@@ -1,0 +1,12 @@
+{
+  "name": "enkyklios",
+  "displayName": "Enkyklios",
+  "version": "1.0.0",
+  "description": "Enkyklios (ἐγκύκλιος) — 通用自适应学习插件：拆解知识底层逻辑、防跑偏主线锚点、随堂白板 HUD、注意力节律与弹性时间胶囊、可选飞书手机传图。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "帮我初始化学习画像，我想系统学习一个新领域",
+    "把这份资料或主题拆解出底层逻辑和阶段学习路线图",
+    "打开 Enkyklios 随堂白板，继续我当前领域的辅导或测验"
+  ]
+}

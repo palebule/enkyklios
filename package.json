@@ -1,0 +1,53 @@
+{
+  "name": "enkyklios",
+  "version": "1.0.0",
+  "description": "Enkyklios — local-first adaptive learning plugin for Antigravity (MCP App + Skills + Rules)",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "homepage": "https://github.com/palebule/enkyklios",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/palebule/enkyklios.git"
+  },
+  "bugs": {
+    "url": "https://github.com/palebule/enkyklios/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "learning",
+    "ai-tutor",
+    "socratic-tutor",
+    "local-first",
+    "adaptive-learning"
+  ],
+  "scripts": {
+    "build:server": "esbuild src/server.ts --bundle --platform=node --target=node20 --format=esm --external:@larksuiteoapi/node-sdk --outfile=dist/server.mjs --banner:js=\"import { createRequire as __lcCreateRequire } from 'node:module'; const require = __lcCreateRequire(import.meta.url);\"",
+    "build:ui": "vite build",
+    "build": "npm run build:server && npm run build:ui",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --test test/store.test.ts",
+    "test:smoke": "node --test test/mcp-smoke.test.mjs",
+    "test": "npm run test:unit && npm run test:smoke",
+    "link:plugin": "ln -sfn \"$(pwd)\" \"$HOME/.gemini/config/plugins/enkyklios\""
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.78.0",
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.2.0",
+    "vite-plugin-singlefile": "^2.1.0"
+  }
+}
