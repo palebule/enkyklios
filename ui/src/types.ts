@@ -4,6 +4,8 @@ export type {
   AttentionAdvice,
   AttentionSample,
   AttentionTrigger,
+  BoardNote,
+  BoardNoteKind,
   BoardProblem,
   BoardVisual,
   DomainStats,

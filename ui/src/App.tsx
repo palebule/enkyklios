@@ -4,7 +4,7 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
-import type { FullAppState, NodeStatus, RoadmapNode } from './types.ts';
+import type { BoardNoteKind, FullAppState, NodeStatus, RoadmapNode } from './types.ts';
 import mascotAvatar from './assets/mascot-avatar.webp';
 import mascotMini from './assets/mascot-mini.webp';
 
@@ -59,6 +59,19 @@ function formatShortTime(iso: string): string {
   }
 }
 
+function noteKindLabel(kind?: BoardNoteKind): string {
+  switch (kind) {
+    case 'formula':
+      return '公式';
+    case 'step':
+      return '步骤';
+    case 'warning':
+      return '易错';
+    default:
+      return '要点';
+  }
+}
+
 export function AppRoot() {
   const appRef = useRef<App | null>(null);
   const [connected, setConnected] = useState(false);
@@ -67,6 +80,7 @@ export function AppRoot() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const lastStateHashRef = useRef<string>('');
 
   const [expandedNodeId, setExpandedNodeId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
@@ -106,15 +120,38 @@ export function AppRoot() {
     []
   );
 
-  const refreshState = useCallback(async () => {
+  const refreshState = useCallback(async (silent = false) => {
     try {
       const next = await callTool<FullAppState>('app_get_state', {});
-      setState(next);
-      setError(null);
+      const hash = JSON.stringify({
+        activeDomainId: next.activeDomainId,
+        board: next.store.domains.find((d) => d.id === next.activeDomainId)?.teachingBoard ?? null,
+        mastery: next.domainStats?.masteryPercent ?? 0,
+        att: next.globalStats.latestAttention?.id ?? null,
+        snap: next.store.resumeSnapshot?.savedAt ?? null,
+        inbox: next.feishuStatus?.itemCount ?? 0,
+        inboxTop: next.feishuStatus?.recentItems[0]?.id ?? null,
+        props: next.globalStats.pendingProposalsCount,
+      });
+      if (!silent || hash !== lastStateHashRef.current) {
+        lastStateHashRef.current = hash;
+        setState(next);
+      }
+      if (!silent) setError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!silent) setError(err instanceof Error ? err.message : String(err));
     }
   }, [callTool]);
+
+  // Auto-sync live teaching board & mobile inbox every 2.5s while visible
+  useEffect(() => {
+    if (!connected) return;
+    const timer = window.setInterval(() => {
+      if (busy || document.visibilityState !== 'visible') return;
+      void refreshState(true);
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [connected, busy, refreshState]);
 
   useEffect(() => {
     let disposed = false;
@@ -260,7 +297,10 @@ export function AppRoot() {
     null;
 
   const mainlineText = board?.mainlineGoal || nextNode?.title || activeDomain?.goal || '';
-  const hasBoardContent = Boolean(board?.activeProblem || (board?.visuals?.length ?? 0) > 0);
+  const boardNotes = board?.notes ?? [];
+  const hasBoardContent = Boolean(
+    boardNotes.length > 0 || board?.activeProblem || (board?.visuals?.length ?? 0) > 0
+  );
   const feishuImages = feishu.recentItems.filter((it) => it.type === 'image');
   const feishuTexts = feishu.recentItems.filter((it) => it.type === 'text');
 
@@ -425,14 +465,18 @@ export function AppRoot() {
         </section>
       ) : (
         <>
-          {/* 2. 随堂白板区：当前讲题卡片 + AI 图示画廊 */}
-          {hasBoardContent && (
-            <section className="card board-card">
-              <div className="att-header">
-                <span className="section-title board-title-wrap">
-                  <span className="brand-spark" aria-hidden="true">✦</span>
-                  <span>随堂白板</span>
+          {/* 2. 常驻 C 位：实时随堂白板（板书要点 / 公式 / 题卡 / AI 图示） */}
+          <section className="card board-card board-live">
+            <div className="att-header">
+              <span className="section-title board-title-wrap">
+                <span className="brand-spark" aria-hidden="true">✦</span>
+                <span>随堂白板</span>
+                <span className="live-pill" title="每 2.5 秒自动与 AI 板书同步">
+                  <span className="live-dot" />
+                  LIVE
                 </span>
+              </span>
+              {hasBoardContent && (
                 <button
                   className="link-btn"
                   disabled={busy}
@@ -446,74 +490,112 @@ export function AppRoot() {
                 >
                   清空
                 </button>
+              )}
+            </div>
+
+            {!hasBoardContent ? (
+              <div className="board-empty">
+                <div className="board-empty-title">黑板已就绪 · 等待板书同步</div>
+                <div className="board-empty-desc">
+                  聊天框听短句讲解，这里会自动同步<strong>公式要点、当前题卡与 AI 图示</strong>。
+                </div>
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() =>
+                    void sendOrCopy(
+                      `请把我们当前要学的「${activeDomain?.name ?? '主题'}${nextNode ? ` · ${nextNode.title}` : ''}」的核心概念/公式/题卡通过 commit_learning_update(boardUpdate=...) 写到侧边栏随堂白板，聊天框只保留简短引导与 1 个提问。`,
+                      '同步当前板书'
+                    )
+                  }
+                >
+                  ✦ 让 AI 把当前内容写上白板
+                </button>
               </div>
-
-              {board?.activeProblem && (
-                <div className="problem-box">
-                  <div className="att-header">
-                    <span className="problem-title">{board.activeProblem.title}</span>
-                    <button
-                      className="link-btn"
-                      disabled={busy}
-                      onClick={() =>
-                        void mutate(
-                          'app_clear_board',
-                          { target: 'problem', domainId: activeDomain?.id },
-                          '题卡已收起'
-                        )
-                      }
-                    >
-                      收起
-                    </button>
-                  </div>
-                  <div className="problem-stem">{board.activeProblem.stem}</div>
-                  {board.activeProblem.constants && board.activeProblem.constants.length > 0 && (
-                    <div className="chip-row">
-                      {board.activeProblem.constants.map((c, idx) => (
-                        <span key={idx} className="const-chip">
-                          {c}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {board.activeProblem.currentStep && (
-                    <div className="problem-step">
-                      当前卡点：{board.activeProblem.currentStep}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {board?.visuals && board.visuals.length > 0 && (
-                <div className="visual-grid">
-                  {board.visuals.map((v) => (
-                    <div
-                      key={v.id}
-                      className="visual-tile"
-                      onClick={() => {
-                        if (v.imageDataUrl) {
-                          setLightbox({
-                            src: v.imageDataUrl,
-                            title: v.title,
-                            caption: v.caption,
-                          });
-                        }
-                      }}
-                    >
-                      {v.imageDataUrl ? (
-                        <img src={v.imageDataUrl} alt={v.title} />
-                      ) : (
-                        <div className="visual-fallback">{v.imagePath}</div>
-                      )}
-                      <div className="visual-meta" title={v.caption || v.title}>
-                        {v.title}
+            ) : (
+              <>
+                {boardNotes.length > 0 && (
+                  <div className="board-notes">
+                    {boardNotes.map((n) => (
+                      <div key={n.id} className={`board-note note-${n.kind ?? 'concept'}`}>
+                        <div className="board-note-head">
+                          <span className={`note-badge badge-${n.kind ?? 'concept'}`}>
+                            {noteKindLabel(n.kind)}
+                          </span>
+                          {n.title && <span className="board-note-title">{n.title}</span>}
+                        </div>
+                        <div className="board-note-content">{n.content}</div>
                       </div>
+                    ))}
+                  </div>
+                )}
+
+                {board?.activeProblem && (
+                  <div className="problem-box">
+                    <div className="att-header">
+                      <span className="problem-title">{board.activeProblem.title}</span>
+                      <button
+                        className="link-btn"
+                        disabled={busy}
+                        onClick={() =>
+                          void mutate(
+                            'app_clear_board',
+                            { target: 'problem', domainId: activeDomain?.id },
+                            '题卡已收起'
+                          )
+                        }
+                      >
+                        收起
+                      </button>
                     </div>
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
+                    <div className="problem-stem">{board.activeProblem.stem}</div>
+                    {board.activeProblem.constants && board.activeProblem.constants.length > 0 && (
+                      <div className="chip-row">
+                        {board.activeProblem.constants.map((c, idx) => (
+                          <span key={idx} className="const-chip">
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {board.activeProblem.currentStep && (
+                      <div className="problem-step">
+                        当前卡点：{board.activeProblem.currentStep}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {board?.visuals && board.visuals.length > 0 && (
+                  <div className="visual-grid">
+                    {board.visuals.map((v) => (
+                      <div
+                        key={v.id}
+                        className="visual-tile"
+                        onClick={() => {
+                          if (v.imageDataUrl) {
+                            setLightbox({
+                              src: v.imageDataUrl,
+                              title: v.title,
+                              caption: v.caption,
+                            });
+                          }
+                        }}
+                      >
+                        {v.imageDataUrl ? (
+                          <img src={v.imageDataUrl} alt={v.title} />
+                        ) : (
+                          <div className="visual-fallback">{v.imagePath}</div>
+                        )}
+                        <div className="visual-meta" title={v.caption || v.title}>
+                          {v.title}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
 
           {/* 3. 飞书手机收件箱快览（有数据时自动出现） */}
           {feishu.recentItems.length > 0 && (

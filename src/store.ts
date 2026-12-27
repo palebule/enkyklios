@@ -6,6 +6,8 @@ import type {
   AttentionSample,
   AttentionTrigger,
   BarrierMap,
+  BoardNote,
+  BoardNoteKind,
   BoardProblem,
   BoardVisual,
   DifficultyKind,
@@ -68,6 +70,7 @@ function normalizeMcqChoice(raw: string): string {
   return trimmed.toUpperCase();
 }
 
+const MAX_BOARD_NOTES = 6;
 const MAX_BOARD_VISUALS = 4;
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
 const MIME_BY_EXT: Record<string, string> = {
@@ -1177,6 +1180,9 @@ export class StoreManager {
     boardUpdate?: {
       mainlineGoal?: string;
       mainlineNodeId?: string;
+      notes?: Array<{ title?: string; content: string; kind?: BoardNoteKind }>;
+      addNote?: { title?: string; content: string; kind?: BoardNoteKind };
+      clearNotes?: boolean;
       activeProblem?: Omit<BoardProblem, 'updatedAt'> & { updatedAt?: string };
       addVisual?: {
         id?: string;
@@ -1330,15 +1336,41 @@ export class StoreManager {
         const board: TeachingBoard = targetDomain.teachingBoard
           ? {
               ...targetDomain.teachingBoard,
+              notes: Array.isArray(targetDomain.teachingBoard.notes)
+                ? [...targetDomain.teachingBoard.notes]
+                : [],
               visuals: [...targetDomain.teachingBoard.visuals],
             }
-          : { visuals: [], updatedAt: nowIso };
+          : { notes: [], visuals: [], updatedAt: nowIso };
 
         if (typeof bu.mainlineGoal === 'string') {
           board.mainlineGoal = bu.mainlineGoal.trim();
         }
         if (typeof bu.mainlineNodeId === 'string') {
           board.mainlineNodeId = bu.mainlineNodeId.trim();
+        }
+        if (bu.clearNotes) {
+          board.notes = [];
+        } else if (Array.isArray(bu.notes)) {
+          board.notes = bu.notes
+            .filter((n) => n && typeof n.content === 'string' && n.content.trim())
+            .slice(-MAX_BOARD_NOTES)
+            .map((n): BoardNote => ({
+              id: genId('note'),
+              ...(n.title ? { title: String(n.title).trim() } : {}),
+              content: String(n.content).trim(),
+              kind: n.kind ?? 'concept',
+              createdAt: nowIso,
+            }));
+        } else if (bu.addNote && bu.addNote.content && bu.addNote.content.trim()) {
+          const nextNote: BoardNote = {
+            id: genId('note'),
+            ...(bu.addNote.title ? { title: String(bu.addNote.title).trim() } : {}),
+            content: String(bu.addNote.content).trim(),
+            kind: bu.addNote.kind ?? 'concept',
+            createdAt: nowIso,
+          };
+          board.notes = [...(board.notes ?? []), nextNote].slice(-MAX_BOARD_NOTES);
         }
         if (bu.clearProblem) {
           delete board.activeProblem;
@@ -1387,11 +1419,17 @@ export class StoreManager {
     };
   }
 
-  public clearBoard(target: 'problem' | 'visuals' | 'all' = 'all', domainId?: string) {
+  public clearBoard(
+    target: 'notes' | 'problem' | 'visuals' | 'all' = 'all',
+    domainId?: string
+  ) {
     return this.mutate((store) => {
       const domain = store.domains.find((d) => d.id === (domainId ?? store.activeDomainId));
       if (!domain) return { cleared: false };
       if (!domain.teachingBoard) return { cleared: true };
+      if (target === 'notes' || target === 'all') {
+        domain.teachingBoard.notes = [];
+      }
       if (target === 'problem' || target === 'all') {
         delete domain.teachingBoard.activeProblem;
       }

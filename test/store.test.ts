@@ -282,7 +282,28 @@ describe('StoreManager & Learning Logic', () => {
       assert.equal(ctx.timeCapsules.length, 3);
       assert.equal('imageDataUrl' in ctx.activeDomain.teachingBoard.visuals[0], false);
 
-      // Clear problem only, then visuals
+      // Test board notes (formula/concept/step/warning) and clearBoard('notes')
+      store.commitLearningUpdate({
+        boardUpdate: {
+          notes: [
+            { kind: 'formula', title: '特征方程', content: 'det(A - λI) = 0' },
+            { kind: 'warning', title: '易错点', content: '先写矩阵减法再求行列式' },
+          ],
+        },
+      });
+      store.commitLearningUpdate({
+        boardUpdate: {
+          addNote: { kind: 'step', title: '第 1 步', content: '展开对角线乘积' },
+        },
+      });
+      assert.equal(store.load().domains[0].teachingBoard?.notes?.length, 3);
+      assert.equal(store.load().domains[0].teachingBoard?.notes?.[0].kind, 'formula');
+
+      store.clearBoard('notes');
+      assert.equal(store.load().domains[0].teachingBoard?.notes?.length, 0);
+      assert.equal(store.load().domains[0].teachingBoard?.visuals.length, 4);
+
+      // Clear problem only, then all
       store.clearBoard('problem');
       assert.equal(store.load().domains[0].teachingBoard?.activeProblem, undefined);
       assert.equal(store.load().domains[0].teachingBoard?.visuals.length, 4);

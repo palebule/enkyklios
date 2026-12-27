@@ -253,9 +253,20 @@ export interface BoardVisual {
   imageDataUrl?: string;
 }
 
+export type BoardNoteKind = 'formula' | 'concept' | 'step' | 'warning';
+
+export interface BoardNote {
+  id: string;
+  title?: string;
+  content: string;
+  kind?: BoardNoteKind;
+  createdAt: string;
+}
+
 export interface TeachingBoard {
   mainlineGoal?: string;
   mainlineNodeId?: string;
+  notes?: BoardNote[];
   activeProblem?: BoardProblem;
   visuals: BoardVisual[];
   updatedAt: string;

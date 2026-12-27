@@ -1,6 +1,6 @@
 {
   "name": "enkyklios",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Enkyklios — local-first adaptive learning plugin for Antigravity (MCP App + Skills + Rules)",
   "type": "module",
   "private": false,

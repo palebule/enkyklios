@@ -56,7 +56,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'open_enkyklios',
     title: 'Enkyklios',
     description:
-      '打开或刷新「Enkyklios」随堂白板与学习面板（支持侧边栏 aux_pane 与全局 global 视图）。空参数返回当前学习概览。',
+      '打开或刷新「Enkyklios」实时随堂白板（aux_pane = 黑板板书/公式/题卡/图示）。开始辅导或讲题第一轮应主动调用此工具展开白板，并在讲解时配合 commit_learning_update(boardUpdate=...) 实时同步板书。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -123,7 +123,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'commit_learning_update',
     title: '提交学习落库',
     description:
-      '统一收尾落库与白板同步工具：更新节点掌握度(0-5)/状态/笔记、写入 StudySession 复盘、记录 1-10 分注意力样本、保存或清除 ResumeSnapshot 断点、提交 pending 画像建议，以及通过 boardUpdate 实时更新侧边栏随堂白板（主线目标、当前题目卡片、AI 生成图示路径）。',
+      '统一落库与实时白板同步工具：侧边栏是实时随堂黑板——讲新概念、推公式、讲例题、标易错点或用 matplotlib 画图时，必须在本轮同步调用 boardUpdate 将主线目标、板书要点(notes/addNote)、题卡(activeProblem)与图示(addVisual)写上白板；收尾时顺便提交节点进度、复盘、注意力样本、断点与 pending 画像建议。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -191,10 +191,34 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
         boardUpdate: {
           type: 'object',
           description:
-            '可选：实时同步侧边栏「随堂白板」——讲题或用 matplotlib 出图后顺手写入，避免用户上翻聊天记录',
+            '实时同步侧边栏「随堂白板」——讲新概念、列公式、讲题、标易错点或用 matplotlib 出图时必须同步写入（聊天框=口语讲解，侧边栏=黑板板书）',
           properties: {
             mainlineGoal: { type: 'string', description: '当前主线目标（一句话）' },
             mainlineNodeId: { type: 'string', description: '当前主线对应的节点 ID' },
+            notes: {
+              type: 'array',
+              description: '整批替换当前黑板板书要点（最多保留最近 6 条，最适合每步更新黑板）',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  content: { type: 'string' },
+                  kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning'] },
+                },
+                required: ['content'],
+              },
+            },
+            addNote: {
+              type: 'object',
+              description: '向黑板追加一条板书要点（最多保留最近 6 条）',
+              properties: {
+                title: { type: 'string' },
+                content: { type: 'string' },
+                kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning'] },
+              },
+              required: ['content'],
+            },
+            clearNotes: { type: 'boolean' },
             activeProblem: {
               type: 'object',
               description: '当前正在讲解的题目卡片',
@@ -447,11 +471,11 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
   },
   {
     name: 'app_clear_board',
-    description: 'UI 专用：清空随堂白板上的当前题目卡片、AI 图示或全部内容。',
+    description: 'UI 专用：清空随堂白板上的板书要点、当前题目卡片、AI 图示或全部内容。',
     inputSchema: {
       type: 'object',
       properties: {
-        target: { type: 'string', enum: ['problem', 'visuals', 'all'] },
+        target: { type: 'string', enum: ['notes', 'problem', 'visuals', 'all'] },
         domainId: { type: 'string' },
       },
       additionalProperties: false,
@@ -579,6 +603,17 @@ export function handleToolCall(
             | {
                 mainlineGoal?: string;
                 mainlineNodeId?: string;
+                notes?: Array<{
+                  title?: string;
+                  content: string;
+                  kind?: 'formula' | 'concept' | 'step' | 'warning';
+                }>;
+                addNote?: {
+                  title?: string;
+                  content: string;
+                  kind?: 'formula' | 'concept' | 'step' | 'warning';
+                };
+                clearNotes?: boolean;
                 activeProblem?: {
                   title: string;
                   stem: string;
@@ -752,7 +787,9 @@ export function handleToolCall(
 
       case 'app_clear_board': {
         const target =
-          args.target === 'problem' || args.target === 'visuals' ? args.target : 'all';
+          args.target === 'notes' || args.target === 'problem' || args.target === 'visuals'
+            ? args.target
+            : 'all';
         const res = store.clearBoard(
           target,
           typeof args.domainId === 'string' ? args.domainId : undefined
