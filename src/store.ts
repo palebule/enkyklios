@@ -144,13 +144,27 @@ function loadFeishuStatus(dataDir: string): FeishuStatus {
           filePath?: string;
         };
         const isImage = parsed.kind === 'image' && Boolean(parsed.filePath);
-        const imageDataUrl = isImage ? readImageAsDataUrl(parsed.filePath) : undefined;
+        let resolvedPath = parsed.filePath;
+        if (isImage && resolvedPath && !fs.existsSync(resolvedPath)) {
+          // Migrate legacy paths after repo/plugin rename
+          for (const legacy of ['/plugin_data/learn-compass/', '/plugin_data/paideia/']) {
+            if (resolvedPath.includes(legacy)) {
+              const tailPath = resolvedPath.split(legacy)[1];
+              const candidate = path.join(dataDir, tailPath);
+              if (fs.existsSync(candidate)) {
+                resolvedPath = candidate;
+                break;
+              }
+            }
+          }
+        }
+        const imageDataUrl = isImage ? readImageAsDataUrl(resolvedPath) : undefined;
         recentItems.push({
           id: parsed.id ?? genId('inbox'),
           receivedAt: parsed.createdAt ?? new Date().toISOString(),
           type: isImage ? 'image' : 'text',
           ...(parsed.text ? { text: parsed.text } : {}),
-          ...(parsed.filePath ? { imagePath: parsed.filePath } : {}),
+          ...(resolvedPath ? { imagePath: resolvedPath } : {}),
           ...(imageDataUrl ? { imageDataUrl } : {}),
         });
       } catch {

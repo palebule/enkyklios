@@ -5,6 +5,8 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import type { BoardNoteKind, FullAppState, NodeStatus, RoadmapNode } from './types.ts';
+import 'katex/dist/katex.min.css';
+import { BoardText } from './BoardText.tsx';
 import mascotAvatar from './assets/mascot-avatar.webp';
 import mascotMini from './assets/mascot-mini.webp';
 
@@ -426,7 +428,9 @@ export function AppRoot() {
         {activeDomain && mainlineText && (
           <div className="mainline-bar" title={mainlineText}>
             <span className="mainline-tag">📍 主线</span>
-            <span className="mainline-text">{mainlineText}</span>
+            <span className="mainline-text">
+              <BoardText text={mainlineText} inline />
+            </span>
           </div>
         )}
       </header>
@@ -514,23 +518,28 @@ export function AppRoot() {
             ) : (
               <>
                 {boardNotes.length > 0 && (
-                  <div className="board-notes">
+                  <div className="board-sheet">
                     {boardNotes.map((n) => (
-                      <div key={n.id} className={`board-note note-${n.kind ?? 'concept'}`}>
-                        <div className="board-note-head">
-                          <span className={`note-badge badge-${n.kind ?? 'concept'}`}>
-                            {noteKindLabel(n.kind)}
+                      <article key={n.id} className={`board-section note-${n.kind ?? 'concept'}`}>
+                        <div className="board-section-head">
+                          <span className={`chalk-marker marker-${n.kind ?? 'concept'}`} aria-hidden="true" />
+                          <span className="board-section-title">
+                            {n.title || noteKindLabel(n.kind)}
                           </span>
-                          {n.title && <span className="board-note-title">{n.title}</span>}
+                          {n.title && (
+                            <span className={`note-tag tag-${n.kind ?? 'concept'}`}>
+                              {noteKindLabel(n.kind)}
+                            </span>
+                          )}
                         </div>
-                        <div className="board-note-content">{n.content}</div>
-                      </div>
+                        <BoardText text={n.content} className="board-section-body" />
+                      </article>
                     ))}
                   </div>
                 )}
 
                 {board?.activeProblem && (
-                  <div className="problem-box">
+                  <div className="problem-sheet">
                     <div className="att-header">
                       <span className="problem-title">{board.activeProblem.title}</span>
                       <button
@@ -547,19 +556,20 @@ export function AppRoot() {
                         收起
                       </button>
                     </div>
-                    <div className="problem-stem">{board.activeProblem.stem}</div>
+                    <BoardText text={board.activeProblem.stem} className="problem-stem" />
                     {board.activeProblem.constants && board.activeProblem.constants.length > 0 && (
                       <div className="chip-row">
                         {board.activeProblem.constants.map((c, idx) => (
                           <span key={idx} className="const-chip">
-                            {c}
+                            <BoardText text={c} inline />
                           </span>
                         ))}
                       </div>
                     )}
                     {board.activeProblem.currentStep && (
                       <div className="problem-step">
-                        当前卡点：{board.activeProblem.currentStep}
+                        <strong>当前卡点：</strong>
+                        <BoardText text={board.activeProblem.currentStep} inline />
                       </div>
                     )}
                   </div>

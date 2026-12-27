@@ -1,6 +1,6 @@
 {
   "name": "enkyklios",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Enkyklios — local-first adaptive learning plugin for Antigravity (MCP App + Skills + Rules)",
   "type": "module",
   "private": false,
@@ -37,10 +37,12 @@
     "@larksuiteoapi/node-sdk": "^1.78.0",
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
+    "katex": "^0.19.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@types/katex": "^0.16.8",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

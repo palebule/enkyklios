@@ -50,7 +50,7 @@ const ERROR_REASON_ENUM: ErrorReason[] = [
 const BOARD_UPDATE_SCHEMA = {
   type: 'object',
   description:
-    '实时同步侧边栏「随堂白板」——讲新概念、列公式、讲题、标易错点或用 matplotlib 出图时必须同步写入（聊天框=口语讲解，侧边栏=黑板板书）',
+    '实时同步侧边栏「随堂白板」——像真老师写黑板一样精炼清晰！所有数学/化学公式与矩阵必须使用标准 LaTeX（行内 `$...$`，块级矩阵/推导 `$$...$$`），严禁写 `[[1,1],[0,-1]]` 或空格对齐伪矩阵。用 `**加粗**` 标关键词，每屏保持 2-4 块核心板书。',
   properties: {
     mainlineGoal: { type: 'string', description: '当前主线目标（一句话）' },
     mainlineNodeId: { type: 'string', description: '当前主线对应的节点 ID' },
