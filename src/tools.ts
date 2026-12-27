@@ -47,6 +47,92 @@ const ERROR_REASON_ENUM: ErrorReason[] = [
   '动作代偿',
 ];
 
+const BOARD_UPDATE_SCHEMA = {
+  type: 'object',
+  description:
+    '实时同步侧边栏「随堂白板」——讲新概念、列公式、讲题、标易错点或用 matplotlib 出图时必须同步写入（聊天框=口语讲解，侧边栏=黑板板书）',
+  properties: {
+    mainlineGoal: { type: 'string', description: '当前主线目标（一句话）' },
+    mainlineNodeId: { type: 'string', description: '当前主线对应的节点 ID' },
+    notes: {
+      type: 'array',
+      description: '整批替换当前黑板板书要点（最多保留最近 6 条，最适合每步更新黑板）',
+      items: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          content: { type: 'string' },
+          kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning'] },
+        },
+        required: ['content'],
+      },
+    },
+    addNote: {
+      type: 'object',
+      description: '向黑板追加一条板书要点（最多保留最近 6 条）',
+      properties: {
+        title: { type: 'string' },
+        content: { type: 'string' },
+        kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning'] },
+      },
+      required: ['content'],
+    },
+    clearNotes: { type: 'boolean' },
+    activeProblem: {
+      type: 'object',
+      description: '当前正在讲解的题目卡片',
+      properties: {
+        title: { type: 'string' },
+        stem: { type: 'string' },
+        constants: { type: 'array', items: { type: 'string' } },
+        currentStep: { type: 'string' },
+      },
+      required: ['stem'],
+    },
+    addVisual: {
+      type: 'object',
+      description: '向白板追加一张本地图示（自动去重并最多保留最近 4 张）',
+      properties: {
+        title: { type: 'string' },
+        imagePath: { type: 'string' },
+        caption: { type: 'string' },
+      },
+      required: ['title', 'imagePath'],
+    },
+    clearProblem: { type: 'boolean' },
+    clearVisuals: { type: 'boolean' },
+  },
+};
+
+type BoardUpdateArg = {
+  mainlineGoal?: string;
+  mainlineNodeId?: string;
+  notes?: Array<{
+    title?: string;
+    content: string;
+    kind?: 'formula' | 'concept' | 'step' | 'warning';
+  }>;
+  addNote?: {
+    title?: string;
+    content: string;
+    kind?: 'formula' | 'concept' | 'step' | 'warning';
+  };
+  clearNotes?: boolean;
+  activeProblem?: {
+    title: string;
+    stem: string;
+    constants?: string[];
+    currentStep?: string;
+  };
+  addVisual?: {
+    title: string;
+    imagePath: string;
+    caption?: string;
+  };
+  clearProblem?: boolean;
+  clearVisuals?: boolean;
+};
+
 // STRICTLY 4 model-visible tools + 14 app-only tools
 export const TOOL_DEFINITIONS: ToolDef[] = [
   // ========================
@@ -56,16 +142,17 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'open_enkyklios',
     title: 'Enkyklios',
     description:
-      '打开或刷新「Enkyklios」实时随堂白板（aux_pane = 黑板板书/公式/题卡/图示）。开始辅导或讲题第一轮应主动调用此工具展开白板，并在讲解时配合 commit_learning_update(boardUpdate=...) 实时同步板书。',
+      '写板书并自动唤起/刷新侧边栏「Enkyklios」实时随堂白板（aux_pane）。讲新概念、列公式、推步骤、讲例题或用 matplotlib 出图时，直接调用 open_enkyklios(boardUpdate=...) 即可一步完成写板书 + 自动打开/刷新白板。空参数返回当前学习概览。',
     inputSchema: {
       type: 'object',
       properties: {
-        domainId: { type: 'string', description: '可选：指定要展示的学习领域 ID' },
+        domainId: { type: 'string', description: '可选：指定要展示或写入板书的学习领域 ID' },
         tab: {
           type: 'string',
           enum: ['roadmap', 'practice', 'profile'],
           description: '可选：兼容旧参数的视图提示',
         },
+        boardUpdate: BOARD_UPDATE_SCHEMA,
       },
       additionalProperties: false,
     },
@@ -188,62 +275,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
           },
           required: ['reason', 'evidence'],
         },
-        boardUpdate: {
-          type: 'object',
-          description:
-            '实时同步侧边栏「随堂白板」——讲新概念、列公式、讲题、标易错点或用 matplotlib 出图时必须同步写入（聊天框=口语讲解，侧边栏=黑板板书）',
-          properties: {
-            mainlineGoal: { type: 'string', description: '当前主线目标（一句话）' },
-            mainlineNodeId: { type: 'string', description: '当前主线对应的节点 ID' },
-            notes: {
-              type: 'array',
-              description: '整批替换当前黑板板书要点（最多保留最近 6 条，最适合每步更新黑板）',
-              items: {
-                type: 'object',
-                properties: {
-                  title: { type: 'string' },
-                  content: { type: 'string' },
-                  kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning'] },
-                },
-                required: ['content'],
-              },
-            },
-            addNote: {
-              type: 'object',
-              description: '向黑板追加一条板书要点（最多保留最近 6 条）',
-              properties: {
-                title: { type: 'string' },
-                content: { type: 'string' },
-                kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning'] },
-              },
-              required: ['content'],
-            },
-            clearNotes: { type: 'boolean' },
-            activeProblem: {
-              type: 'object',
-              description: '当前正在讲解的题目卡片',
-              properties: {
-                title: { type: 'string' },
-                stem: { type: 'string' },
-                constants: { type: 'array', items: { type: 'string' } },
-                currentStep: { type: 'string' },
-              },
-              required: ['stem'],
-            },
-            addVisual: {
-              type: 'object',
-              description: '向白板追加一张本地图示（自动去重并最多保留最近 4 张）',
-              properties: {
-                title: { type: 'string' },
-                imagePath: { type: 'string' },
-                caption: { type: 'string' },
-              },
-              required: ['title', 'imagePath'],
-            },
-            clearProblem: { type: 'boolean' },
-            clearVisuals: { type: 'boolean' },
-          },
-        },
+        boardUpdate: BOARD_UPDATE_SCHEMA,
         initialOnboarding: {
           type: 'object',
           description: '仅当 profile.onboarded === false 时生效的首次建档数据；已建档后会被忽略并提示改用 profileProposal。',
@@ -517,17 +549,32 @@ export function handleToolCall(
             store.switchOrCreateDomain({ action: 'switch', domainId: requestedDomainId });
           }
         }
+        const boardUpdate = args.boardUpdate as BoardUpdateArg | undefined;
+        let boardUpdated = false;
+        if (boardUpdate && typeof boardUpdate === 'object') {
+          const res = store.commitLearningUpdate({
+            domainId: requestedDomainId,
+            boardUpdate,
+          });
+          boardUpdated = Boolean(res.boardUpdated);
+        }
         const state = store.getFullState();
         const active = state.store.domains.find((d) => d.id === state.activeDomainId) ?? null;
+        const actionPrefix = boardUpdated
+          ? '已写入板书并唤起/刷新 Enkyklios 随堂白板'
+          : '已打开 Enkyklios 随堂白板';
         const summaryText = active
-          ? `已打开 Enkyklios 随堂白板（当前领域：${active.icon} ${active.name}，掌握度 ${state.domainStats?.masteryPercent ?? 0}%，最新注意力 ${state.globalStats.latestAttention?.score ?? '-'}/10，待确认建议 ${state.globalStats.pendingProposalsCount} 条）。`
-          : '已打开 Enkyklios 随堂白板（当前为空状态，可在面板点击「开始学一门新东西」或「加载示例先看看」）。';
+          ? `${actionPrefix}（当前领域：${active.icon} ${active.name}，掌握度 ${state.domainStats?.masteryPercent ?? 0}%，板书 ${active.teachingBoard?.notes?.length ?? 0} 条，图示 ${active.teachingBoard?.visuals?.length ?? 0} 张，最新注意力 ${state.globalStats.latestAttention?.score ?? '-'}/10，待确认建议 ${state.globalStats.pendingProposalsCount} 条）。`
+          : `${actionPrefix}（当前为空状态，可在面板点击「开始学一门新东西」或「加载示例先看看」）。`;
         return okResult(summaryText, {
           initialTab: tab,
           activeDomainId: state.activeDomainId,
+          boardUpdated,
           summary: {
             domainName: active?.name ?? null,
             masteryPercent: state.domainStats?.masteryPercent ?? 0,
+            boardNotesCount: active?.teachingBoard?.notes?.length ?? 0,
+            boardVisualsCount: active?.teachingBoard?.visuals?.length ?? 0,
             latestScore: state.globalStats.latestAttention?.score ?? null,
             pendingProposalsCount: state.globalStats.pendingProposalsCount,
           },
@@ -599,36 +646,7 @@ export function handleToolCall(
             reason: string;
             evidence: string;
           },
-          boardUpdate: args.boardUpdate as
-            | {
-                mainlineGoal?: string;
-                mainlineNodeId?: string;
-                notes?: Array<{
-                  title?: string;
-                  content: string;
-                  kind?: 'formula' | 'concept' | 'step' | 'warning';
-                }>;
-                addNote?: {
-                  title?: string;
-                  content: string;
-                  kind?: 'formula' | 'concept' | 'step' | 'warning';
-                };
-                clearNotes?: boolean;
-                activeProblem?: {
-                  title: string;
-                  stem: string;
-                  constants?: string[];
-                  currentStep?: string;
-                };
-                addVisual?: {
-                  title: string;
-                  imagePath: string;
-                  caption?: string;
-                };
-                clearProblem?: boolean;
-                clearVisuals?: boolean;
-              }
-            | undefined,
+          boardUpdate: args.boardUpdate as BoardUpdateArg | undefined,
           initialOnboarding: args.initialOnboarding as Partial<LearnerProfile>,
         });
         return okResult(`学习进度已落库：${JSON.stringify(res)}`, res);

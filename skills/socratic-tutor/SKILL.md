@@ -26,9 +26,8 @@ description: 基于学习画像与实时注意力分的苏格拉底式单问互�
   若用户在支线追问已连续超过 **2 轮**，主动询问：「支线先讲到这，要**回到主线**还是**继续深挖**？」
 - **随堂白板实时板书（必做，分工协议）**：
   - **聊天框**只放口语引导与 1 个提问（≤250 字）；**侧边栏白板**放结构化板书，用户不用往上翻聊天记录。
-  - 辅导/讲题第 1 轮先调用 `open_enkyklios` 展开侧边栏白板。
-  - 每讲新概念、推公式、写步骤、标易错点或讲例题时，**必须在本轮同步调用** `commit_learning_update({ boardUpdate: { mainlineGoal, notes: [{ kind: 'formula' | 'concept' | 'step' | 'warning', title, content }], activeProblem: { title, stem, constants, currentStep } } })`（单条追加用 `addNote`）。
-  - 数理化函数/坐标曲线禁止用 Mermaid `xychart-beta` 或 ASCII 字符画，直接用 Python `matplotlib` 输出清晰 PNG 图，并用 `boardUpdate.addVisual` 同步到随堂白板大图展示。
+  - 每讲新概念、推公式、写步骤、标易错点或讲例题时，**必须在本轮直接调用 `open_enkyklios({ boardUpdate: { mainlineGoal, notes: [{ kind: 'formula' | 'concept' | 'step' | 'warning', title, content }], activeProblem: { title, stem, constants, currentStep } } })`**（单条追加用 `addNote`），既自动唤起侧边栏又零延迟刷新白板。
+  - 数理化函数/坐标曲线禁止用 Mermaid `xychart-beta` 或 ASCII 字符画，直接用 Python `matplotlib` 输出清晰 PNG 图，并用 `open_enkyklios({ boardUpdate: { addVisual: ... } })` 同步到随堂白板大图展示。
 - **弹性时间胶囊配餐**：结合 `get_learning_context` 返回的 `timeCapsules` 按用户当前时间（`5m / 20m / 45m+`）动态配餐，绝不对未完成计划制造逾期负罪感。
 - **联网破壁教学**：遇前沿知识、工具文档或用户指定资料时，先用 `search_web` 查权威来源，再转译为人话类比并标注来源，不贴大段原文。
 - `gentle`：卡壳 1 次即给关键类比与提示。

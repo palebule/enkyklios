@@ -149,10 +149,27 @@ describe('MCP Server stdio smoke test', () => {
       assert.ok(!resetDemo.isError);
       assert.equal(resetDemo.structuredContent.domainCount, 2);
 
-      // Exercise open_enkyklios with demo data
-      const openRes = await client.request('tools/call', { name: 'open_enkyklios', arguments: {} });
+      // Exercise open_enkyklios with boardUpdate (auto-open + live board write in one step)
+      const openRes = await client.request('tools/call', {
+        name: 'open_enkyklios',
+        arguments: {
+          boardUpdate: {
+            mainlineGoal: '理解矩阵乘法作为空间变换',
+            notes: [{ kind: 'formula', title: '矩阵乘向量', content: 'A·v = x·î + y·ĵ' }],
+          },
+        },
+      });
       assert.ok(!openRes.isError);
       assert.equal(openRes.structuredContent.activeDomainId, 'domain-linear-algebra');
+      assert.equal(openRes.structuredContent.boardUpdated, true);
+      assert.equal(openRes.structuredContent.summary.boardNotesCount, 1);
+
+      const boardState = await client.request('tools/call', { name: 'app_get_state', arguments: {} });
+      const activeDom = boardState.structuredContent.store.domains.find(
+        (d) => d.id === 'domain-linear-algebra'
+      );
+      assert.equal(activeDom.teachingBoard.mainlineGoal, '理解矩阵乘法作为空间变换');
+      assert.equal(activeDom.teachingBoard.notes.length, 1);
 
       // Exercise get_learning_context (spoiler-free)
       const ctxRes = await client.request('tools/call', {
