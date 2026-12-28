@@ -9,6 +9,7 @@ import type {
   BoardNote,
   BoardNoteKind,
   BoardProblem,
+  BoardStatus,
   BoardVisual,
   DifficultyKind,
   ErrorReason,
@@ -22,11 +23,16 @@ import type {
   PracticeDrill,
   ProfileProposal,
   QuizQuestion,
+  ResearchCue,
   ResumeSnapshot,
   RoadmapNode,
   StudySession,
   TeachingBoard,
+  TeachingBoardSnapshot,
   TimeCapsule,
+  TrickCard,
+  TrickKind,
+  TrickStatus,
 } from './types.ts';
 import { createDemoSeedStore, createEmptyStore } from './seed.ts';
 import {
@@ -39,6 +45,7 @@ import {
   getLatestAttention,
   isNodeDueForReview,
 } from './analytics.ts';
+import { prefetchBiliForNode, readBiliCache } from './bili-ingest.ts';
 
 function genId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(4).toString('hex')}`;
@@ -71,7 +78,42 @@ function normalizeMcqChoice(raw: string): string {
 }
 
 const MAX_BOARD_NOTES = 6;
-const MAX_BOARD_VISUALS = 4;
+const MAX_BOARD_VISUALS = 12;
+const MAX_BOARD_HISTORY = 30;
+const BOARD_STALE_MS = 30 * 60 * 1000;
+const TRICK_KINDS = new Set<TrickKind>(['mnemonic', 'analogy', 'shortcut', 'pitfall']);
+
+function normalizeTrickKind(kind?: unknown): TrickKind {
+  return typeof kind === 'string' && TRICK_KINDS.has(kind as TrickKind)
+    ? (kind as TrickKind)
+    : 'mnemonic';
+}
+
+function trickDedupKey(title: string, oneLiner: string): string {
+  return `${title.trim().toLowerCase()}\u0000${oneLiner.trim().toLowerCase()}`;
+}
+
+function formatTrickNoteContent(trick: TrickCard): string {
+  const parts = [trick.oneLiner.trim()];
+  if (trick.boundary?.trim()) {
+    parts.push(`边界：${trick.boundary.trim()}`);
+  }
+  if (trick.source?.trim()) {
+    parts.push(`来源：${trick.source.trim()}`);
+  }
+  return parts.join('\n');
+}
+
+function sortTricksByPriority(tricks: TrickCard[]): TrickCard[] {
+  return [...tricks].sort((a, b) => {
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+    const savedDiff = (b.status !== 'draft' ? 1 : 0) - (a.status !== 'draft' ? 1 : 0);
+    if (savedDiff !== 0) return savedDiff;
+    return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+  });
+}
+const WATCH_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
 const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -94,6 +136,24 @@ function readImageAsDataUrl(filePath?: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+const LEGACY_DATA_SEGMENTS = ['/plugin_data/learn-compass/', '/plugin_data/paideia/'];
+
+function resolveLegacyInboxPath(dataDir: string, rawPath?: string): string | undefined {
+  if (!rawPath || typeof rawPath !== 'string') return undefined;
+  if (fs.existsSync(rawPath)) return rawPath;
+  for (const legacy of LEGACY_DATA_SEGMENTS) {
+    if (rawPath.includes(legacy)) {
+      const tailPath = rawPath.split(legacy)[1];
+      if (!tailPath) continue;
+      const candidate = path.join(dataDir, tailPath);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return rawPath;
 }
 
 function loadFeishuStatus(dataDir: string): FeishuStatus {
@@ -144,20 +204,7 @@ function loadFeishuStatus(dataDir: string): FeishuStatus {
           filePath?: string;
         };
         const isImage = parsed.kind === 'image' && Boolean(parsed.filePath);
-        let resolvedPath = parsed.filePath;
-        if (isImage && resolvedPath && !fs.existsSync(resolvedPath)) {
-          // Migrate legacy paths after repo/plugin rename
-          for (const legacy of ['/plugin_data/learn-compass/', '/plugin_data/paideia/']) {
-            if (resolvedPath.includes(legacy)) {
-              const tailPath = resolvedPath.split(legacy)[1];
-              const candidate = path.join(dataDir, tailPath);
-              if (fs.existsSync(candidate)) {
-                resolvedPath = candidate;
-                break;
-              }
-            }
-          }
-        }
+        const resolvedPath = isImage ? resolveLegacyInboxPath(dataDir, parsed.filePath) : parsed.filePath;
         const imageDataUrl = isImage ? readImageAsDataUrl(resolvedPath) : undefined;
         recentItems.push({
           id: parsed.id ?? genId('inbox'),
@@ -177,7 +224,7 @@ function loadFeishuStatus(dataDir: string): FeishuStatus {
   }
 }
 
-function buildTimeCapsules(
+export function buildTimeCapsules(
   domain: LearningDomain | null,
   latestScore: number | null
 ): TimeCapsule[] {
@@ -196,16 +243,27 @@ function buildTimeCapsules(
   const mistake = domain.mistakes.find((m) => !m.resolved);
   const lowEnergy = latestScore !== null && latestScore <= 4;
 
+  const savedTricks = sortTricksByPriority(
+    (Array.isArray(domain.tricks) ? domain.tricks : []).filter((t) => t.status !== 'draft')
+  );
+  const topTricks = savedTricks.slice(0, 3);
+  const trickTask =
+    topTricks.length > 0
+      ? `5 分钟快刷 ${topTricks.length} 张口诀卡：${topTricks.map((t) => `「${t.title}」`).join('、')}`
+      : null;
+
   return [
     {
       duration: '5m',
       label: '5 分钟微胶囊',
-      task: mistake
-        ? `回顾 1 条错题：${mistake.questionSnapshot.slice(0, 28)}`
-        : activeNode
-          ? `用 3 句话费曼复述「${activeNode.title}」`
-          : '浏览破壁卡里 1 条术语人话',
-      nodeId: mistake?.nodeId ?? activeNode?.id,
+      task:
+        trickTask ??
+        (mistake
+          ? `回顾 1 条错题：${mistake.questionSnapshot.slice(0, 28)}`
+          : activeNode
+            ? `用 3 句话费曼复述「${activeNode.title}」`
+            : '浏览破壁卡里 1 条术语人话'),
+      nodeId: topTricks[0]?.nodeId ?? mistake?.nodeId ?? activeNode?.id,
     },
     {
       duration: '20m',
@@ -236,6 +294,48 @@ function stripBoardDataUrls(board?: TeachingBoard): TeachingBoard | undefined {
     ...board,
     visuals: board.visuals.map(({ imageDataUrl: _ignored, ...rest }) => rest),
   };
+}
+
+function isBoardNonEmpty(board?: TeachingBoard): boolean {
+  if (!board) return false;
+  return Boolean(
+    (board.notes?.length ?? 0) > 0 ||
+      Boolean(board.activeProblem) ||
+      (board.visuals?.length ?? 0) > 0
+  );
+}
+
+function deriveBoardSnapshotTitle(board: TeachingBoard): string {
+  const goal = board.mainlineGoal?.trim();
+  if (goal) return goal;
+  const noteTitle = board.notes?.[0]?.title?.trim();
+  if (noteTitle) return noteTitle;
+  const problemTitle = board.activeProblem?.title?.trim();
+  if (problemTitle) return problemTitle;
+  const firstContent = board.notes?.[0]?.content?.replace(/\s+/g, ' ').trim();
+  if (firstContent) return firstContent.slice(0, 28);
+  return '随堂板书';
+}
+
+function archiveBoardIntoHistory(
+  domain: LearningDomain,
+  nowIso: string,
+  titleOverride?: string
+): TeachingBoardSnapshot | null {
+  const board = domain.teachingBoard;
+  if (!board || !isBoardNonEmpty(board)) return null;
+  const snapshot: TeachingBoardSnapshot = {
+    id: genId('bhist'),
+    title: titleOverride?.trim() || deriveBoardSnapshotTitle(board),
+    savedAt: nowIso,
+    ...(board.mainlineGoal ? { mainlineGoal: board.mainlineGoal } : {}),
+    notes: Array.isArray(board.notes) ? structuredClone(board.notes) : [],
+    ...(board.activeProblem ? { activeProblem: structuredClone(board.activeProblem) } : {}),
+    visuals: (board.visuals ?? []).map(({ imageDataUrl: _ignored, ...rest }) => ({ ...rest })),
+  };
+  const prev = Array.isArray(domain.boardHistory) ? domain.boardHistory : [];
+  domain.boardHistory = [snapshot, ...prev].slice(0, MAX_BOARD_HISTORY);
+  return snapshot;
 }
 
 export class StoreManager {
@@ -375,6 +475,20 @@ export class StoreManager {
               },
             }
           : {}),
+        ...(Array.isArray(d.boardHistory)
+          ? {
+              boardHistory: d.boardHistory.map((snap) => ({
+                ...snap,
+                visuals:
+                  d.id === activeDomain?.id
+                    ? snap.visuals.map((v) => ({
+                        ...v,
+                        imageDataUrl: readImageAsDataUrl(v.imagePath),
+                      }))
+                    : snap.visuals.map(({ imageDataUrl: _ignored, ...rest }) => rest),
+              })),
+            }
+          : {}),
       })),
     };
 
@@ -388,6 +502,95 @@ export class StoreManager {
       domainStats,
       feishuStatus,
       timeCapsules,
+    };
+  }
+
+  public computeBoardStatus(domain: LearningDomain | null, now = new Date()): BoardStatus {
+    const board = domain?.teachingBoard;
+    const notesCount = board?.notes?.length ?? 0;
+    const visualCount = board?.visuals?.length ?? 0;
+    const updatedAt = board?.updatedAt ?? null;
+    const nonEmpty = isBoardNonEmpty(board);
+    let state: BoardStatus['state'] = 'empty';
+    if (nonEmpty) {
+      const updatedMs = updatedAt ? Date.parse(updatedAt) : Number.NaN;
+      state =
+        Number.isFinite(updatedMs) && now.getTime() - updatedMs > BOARD_STALE_MS
+          ? 'stale'
+          : 'fresh';
+    }
+
+    const ackAt = domain?.lastInboxAckAt ?? '';
+    const ackMs = ackAt ? Date.parse(ackAt) : 0;
+    const seenPaths = new Set<string>();
+    const seenBasenames = new Set<string>();
+    let pendingInboxCount = 0;
+
+    const jsonlPath = path.join(this.dataDir, 'inbox', 'items.jsonl');
+    if (fs.existsSync(jsonlPath)) {
+      try {
+        const lines = fs
+          .readFileSync(jsonlPath, 'utf8')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean);
+        for (const line of lines) {
+          try {
+            const parsed = JSON.parse(line) as {
+              kind?: string;
+              createdAt?: string;
+              filePath?: string;
+            };
+            if (parsed.kind !== 'image') continue;
+            if (parsed.filePath) {
+              const resolvedRaw = resolveLegacyInboxPath(this.dataDir, parsed.filePath) ?? parsed.filePath;
+              const resolved = path.resolve(resolvedRaw);
+              seenPaths.add(resolved);
+              seenBasenames.add(path.basename(resolved));
+            }
+            const createdAt = parsed.createdAt ?? '';
+            if (!ackAt || createdAt > ackAt) {
+              pendingInboxCount += 1;
+            }
+          } catch {
+            // skip malformed line
+          }
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+
+    const imgDir = path.join(this.dataDir, 'inbox', 'images');
+    if (fs.existsSync(imgDir)) {
+      try {
+        for (const entry of fs.readdirSync(imgDir)) {
+          if (entry.startsWith('.')) continue;
+          const ext = path.extname(entry).toLowerCase();
+          if (!WATCH_IMAGE_EXTS.has(ext)) continue;
+          const full = path.resolve(path.join(imgDir, entry));
+          if (seenPaths.has(full) || seenBasenames.has(entry)) continue;
+          try {
+            const st = fs.statSync(full);
+            if (!st.isFile() || st.size === 0) continue;
+            if (!ackAt || st.mtimeMs > ackMs) {
+              pendingInboxCount += 1;
+            }
+          } catch {
+            // skip disappearing file
+          }
+        }
+      } catch {
+        // ignore readdir error
+      }
+    }
+
+    return {
+      state,
+      visualCount,
+      pendingInboxCount,
+      notesCount,
+      updatedAt,
     };
   }
 
@@ -436,12 +639,82 @@ export class StoreManager {
       resumeSnapshot: store.resumeSnapshot ?? null,
       timeMode: store.profile.focusProfile.timeMode ?? 'flexible',
       timeCapsules: buildTimeCapsules(targetDomain, globalStats.latestAttention?.score ?? null),
+      boardStatus: this.computeBoardStatus(targetDomain, now),
       domains: domainSummaries,
       activeDomain: null,
     };
 
     if (targetDomain) {
       const stats = computeDomainStats(targetDomain, globalStats.latestAttention?.score ?? null, now);
+      const tricks = Array.isArray(targetDomain.tricks) ? targetDomain.tricks : [];
+      const activeNode =
+        targetDomain.nodes.find((n) => n.status === 'learning') ??
+        targetDomain.nodes.find((n) => n.status === 'needs-review') ??
+        targetDomain.nodes.find((n) => n.status === 'todo') ??
+        targetDomain.nodes[0] ??
+        null;
+      const nodeTricks = activeNode
+        ? sortTricksByPriority(tricks.filter((t) => t.nodeId === activeNode.id))
+        : [];
+      const unresolvedForActive = activeNode
+        ? targetDomain.mistakes.filter((m) => !m.resolved && m.nodeId === activeNode.id).length
+        : 0;
+
+      let researchCue: ResearchCue = {
+        shouldSearch: false,
+        ...(activeNode ? { targetNodeId: activeNode.id, targetNodeTitle: activeNode.title } : {}),
+        archetype: targetDomain.archetype,
+      };
+      if (activeNode) {
+        if (activeNode.difficultyKind === 'core-hard' && nodeTricks.length === 0) {
+          researchCue = {
+            shouldSearch: true,
+            reason: 'core-hard-no-trick',
+            targetNodeId: activeNode.id,
+            targetNodeTitle: activeNode.title,
+            archetype: targetDomain.archetype,
+          };
+        } else if (unresolvedForActive >= 2) {
+          researchCue = {
+            shouldSearch: true,
+            reason: 'repeated-mistakes',
+            targetNodeId: activeNode.id,
+            targetNodeTitle: activeNode.title,
+            archetype: targetDomain.archetype,
+          };
+        }
+      }
+
+      const toSlimTrick = (t: TrickCard) => ({
+        id: t.id,
+        ...(t.nodeId ? { nodeId: t.nodeId } : {}),
+        kind: t.kind,
+        title: t.title,
+        oneLiner: t.oneLiner,
+        ...(t.boundary ? { boundary: t.boundary } : {}),
+        ...(t.pinned ? { pinned: true } : {}),
+        status: t.status ?? 'saved',
+      });
+
+      const activeNodeTricks = nodeTricks.slice(0, 6).map(toSlimTrick);
+      const pinnedTricks = sortTricksByPriority(tricks.filter((t) => Boolean(t.pinned)))
+        .slice(0, 4)
+        .map(toSlimTrick);
+      const biliDigest = activeNode ? readBiliCache(this.dataDir, activeNode.id) : null;
+      if (
+        activeNode &&
+        researchCue.shouldSearch === true &&
+        !biliDigest &&
+        process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH !== '1'
+      ) {
+        prefetchBiliForNode(this.dataDir, {
+          domainName: targetDomain.name,
+          archetype: targetDomain.archetype,
+          nodeId: activeNode.id,
+          nodeTitle: activeNode.title,
+        });
+      }
+
       const activeObj: Record<string, unknown> = {
         id: targetDomain.id,
         name: targetDomain.name,
@@ -450,6 +723,11 @@ export class StoreManager {
         archetype: targetDomain.archetype,
         secondaryArchetypes: targetDomain.secondaryArchetypes ?? [],
         strategyOverride: targetDomain.strategyOverride ?? null,
+        researchCue,
+        biliDigest: biliDigest ?? null,
+        activeNodeTricks,
+        pinnedTricks,
+        tricksCount: tricks.length,
         stats: {
           masteryPercent: stats.masteryPercent,
           masteredCount: stats.masteredCount,
@@ -1002,7 +1280,7 @@ export class StoreManager {
   }
 
   public saveLearningPlan(args: {
-    kind: 'domain' | 'decomposition' | 'quiz' | 'drill';
+    kind: 'domain' | 'decomposition' | 'quiz' | 'drill' | 'trick';
     domainId?: string;
     payload: Record<string, unknown>;
   }) {
@@ -1135,6 +1413,41 @@ export class StoreManager {
         return { domainId: domain.id, addedQuizIds: added, totalQuizzes: domain.quizzes.length };
       }
 
+      if (args.kind === 'trick') {
+        const rawItems = Array.isArray(payload.tricks) ? payload.tricks : [payload];
+        const existing = Array.isArray(domain.tricks) ? [...domain.tricks] : [];
+        const seenKeys = new Set(existing.map((t) => trickDedupKey(t.title, t.oneLiner)));
+        const addedTrickIds: string[] = [];
+        for (const item of rawItems) {
+          const raw = (item ?? {}) as Partial<TrickCard>;
+          const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+          const oneLiner = typeof raw.oneLiner === 'string' ? raw.oneLiner.trim() : '';
+          if (!title || !oneLiner) continue;
+          const key = trickDedupKey(title, oneLiner);
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const card: TrickCard = {
+            id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : genId('trick'),
+            ...(typeof raw.nodeId === 'string' && raw.nodeId.trim() ? { nodeId: raw.nodeId.trim() } : {}),
+            kind: normalizeTrickKind(raw.kind),
+            title,
+            oneLiner,
+            ...(typeof raw.detail === 'string' && raw.detail.trim() ? { detail: raw.detail.trim() } : {}),
+            ...(typeof raw.boundary === 'string' && raw.boundary.trim() ? { boundary: raw.boundary.trim() } : {}),
+            ...(typeof raw.source === 'string' && raw.source.trim() ? { source: raw.source.trim() } : {}),
+            ...(typeof raw.pinned === 'boolean' ? { pinned: raw.pinned } : {}),
+            status: 'saved',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          existing.push(card);
+          addedTrickIds.push(card.id);
+        }
+        domain.tricks = existing;
+        domain.updatedAt = nowIso;
+        return { domainId: domain.id, addedTrickIds, totalTricks: existing.length };
+      }
+
       // drill
       const drillItems = Array.isArray(payload.drills) ? payload.drills : [payload];
       const addedDrills: string[] = [];
@@ -1207,6 +1520,7 @@ export class StoreManager {
       clearProblem?: boolean;
       clearVisuals?: boolean;
     };
+    trickAdditions?: Array<Partial<TrickCard>>;
     initialOnboarding?: Partial<LearnerProfile>;
   }) {
     return this.mutate((store) => {
@@ -1224,6 +1538,7 @@ export class StoreManager {
         snapshotUpdated: false,
         proposalCreated: false,
         boardUpdated: false,
+        tricksAdded: 0,
         onboardingApplied: false,
         warnings: [] as string[],
       };
@@ -1347,6 +1662,9 @@ export class StoreManager {
 
       if (targetDomain && args.boardUpdate) {
         const bu = args.boardUpdate;
+        if ((Array.isArray(bu.notes) || bu.clearNotes) && isBoardNonEmpty(targetDomain.teachingBoard)) {
+          archiveBoardIntoHistory(targetDomain, nowIso);
+        }
         const board: TeachingBoard = targetDomain.teachingBoard
           ? {
               ...targetDomain.teachingBoard,
@@ -1419,7 +1737,177 @@ export class StoreManager {
         summary.boardUpdated = true;
       }
 
+      if (targetDomain && Array.isArray(args.trickAdditions) && args.trickAdditions.length > 0) {
+        const existing = Array.isArray(targetDomain.tricks) ? [...targetDomain.tricks] : [];
+        const seenKeys = new Set(existing.map((t) => trickDedupKey(t.title, t.oneLiner)));
+        let added = 0;
+        for (const raw of args.trickAdditions) {
+          if (!raw || typeof raw !== 'object') continue;
+          const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+          const oneLiner = typeof raw.oneLiner === 'string' ? raw.oneLiner.trim() : '';
+          if (!title || !oneLiner) continue;
+          const key = trickDedupKey(title, oneLiner);
+          if (seenKeys.has(key)) continue;
+          seenKeys.add(key);
+          const card: TrickCard = {
+            id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : genId('trick'),
+            ...(typeof raw.nodeId === 'string' && raw.nodeId.trim() ? { nodeId: raw.nodeId.trim() } : {}),
+            kind: normalizeTrickKind(raw.kind),
+            title,
+            oneLiner,
+            ...(typeof raw.detail === 'string' && raw.detail.trim() ? { detail: raw.detail.trim() } : {}),
+            ...(typeof raw.boundary === 'string' && raw.boundary.trim() ? { boundary: raw.boundary.trim() } : {}),
+            ...(typeof raw.source === 'string' && raw.source.trim() ? { source: raw.source.trim() } : {}),
+            ...(typeof raw.pinned === 'boolean' ? { pinned: raw.pinned } : {}),
+            status: 'saved',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          existing.push(card);
+          added += 1;
+        }
+        if (added > 0) {
+          targetDomain.tricks = existing;
+          targetDomain.updatedAt = nowIso;
+        }
+        summary.tricksAdded = added;
+      }
+
       return summary;
+    });
+  }
+
+  public saveTrick(args: {
+    domainId?: string;
+    id?: string;
+    nodeId?: string;
+    kind?: TrickKind;
+    title?: string;
+    oneLiner?: string;
+    detail?: string;
+    boundary?: string;
+    source?: string;
+    pinned?: boolean;
+    status?: TrickStatus;
+  }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const nowIso = new Date().toISOString();
+      const tricks = Array.isArray(domain.tricks) ? [...domain.tricks] : [];
+
+      if (args.id) {
+        const idx = tricks.findIndex((t) => t.id === args.id);
+        if (idx !== -1) {
+          const prev = tricks[idx];
+          const updated: TrickCard = {
+            ...prev,
+            ...(typeof args.nodeId === 'string'
+              ? { nodeId: args.nodeId.trim() || undefined }
+              : {}),
+            ...(args.kind !== undefined ? { kind: normalizeTrickKind(args.kind) } : {}),
+            ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
+            ...(typeof args.oneLiner === 'string' && args.oneLiner.trim()
+              ? { oneLiner: args.oneLiner.trim() }
+              : {}),
+            ...(typeof args.detail === 'string'
+              ? { detail: args.detail.trim() || undefined }
+              : {}),
+            ...(typeof args.boundary === 'string'
+              ? { boundary: args.boundary.trim() || undefined }
+              : {}),
+            ...(typeof args.source === 'string'
+              ? { source: args.source.trim() || undefined }
+              : {}),
+            ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
+            ...(args.status === 'saved' || args.status === 'draft' ? { status: args.status } : {}),
+            updatedAt: nowIso,
+          };
+          tricks[idx] = updated;
+          domain.tricks = tricks;
+          domain.updatedAt = nowIso;
+          return { trick: structuredClone(updated), created: false };
+        }
+      }
+
+      const title = typeof args.title === 'string' ? args.title.trim() : '';
+      const oneLiner = typeof args.oneLiner === 'string' ? args.oneLiner.trim() : '';
+      if (!title || !oneLiner) {
+        throw new Error('新建口诀需要非空的 title 和 oneLiner');
+      }
+      const created: TrickCard = {
+        id: typeof args.id === 'string' && args.id.trim() ? args.id.trim() : genId('trick'),
+        ...(typeof args.nodeId === 'string' && args.nodeId.trim()
+          ? { nodeId: args.nodeId.trim() }
+          : {}),
+        kind: normalizeTrickKind(args.kind),
+        title,
+        oneLiner,
+        ...(typeof args.detail === 'string' && args.detail.trim() ? { detail: args.detail.trim() } : {}),
+        ...(typeof args.boundary === 'string' && args.boundary.trim()
+          ? { boundary: args.boundary.trim() }
+          : {}),
+        ...(typeof args.source === 'string' && args.source.trim() ? { source: args.source.trim() } : {}),
+        ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
+        status: args.status === 'draft' ? 'draft' : 'saved',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      tricks.push(created);
+      domain.tricks = tricks;
+      domain.updatedAt = nowIso;
+      return { trick: structuredClone(created), created: true };
+    });
+  }
+
+  public deleteTrick(args: { domainId?: string; trickId: string }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const prev = Array.isArray(domain.tricks) ? domain.tricks : [];
+      const next = prev.filter((t) => t.id !== args.trickId);
+      const deleted = next.length !== prev.length;
+      if (deleted) {
+        domain.tricks = next;
+        domain.updatedAt = new Date().toISOString();
+      }
+      return { deleted, totalTricks: next.length };
+    });
+  }
+
+  public pinTrickToBoard(args: { domainId?: string; trickId: string }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const tricks = Array.isArray(domain.tricks) ? domain.tricks : [];
+      const trick = tricks.find((t) => t.id === args.trickId);
+      if (!trick) throw new Error(`找不到口诀: ${args.trickId}`);
+
+      const nowIso = new Date().toISOString();
+      const board: TeachingBoard = domain.teachingBoard
+        ? {
+            ...domain.teachingBoard,
+            notes: Array.isArray(domain.teachingBoard.notes)
+              ? [...domain.teachingBoard.notes]
+              : [],
+            visuals: Array.isArray(domain.teachingBoard.visuals)
+              ? [...domain.teachingBoard.visuals]
+              : [],
+          }
+        : { notes: [], visuals: [], updatedAt: nowIso };
+
+      const note: BoardNote = {
+        id: genId('note'),
+        title: trick.title,
+        content: formatTrickNoteContent(trick),
+        kind: 'trick',
+        createdAt: nowIso,
+      };
+      board.notes = [...(board.notes ?? []), note].slice(-MAX_BOARD_NOTES);
+      board.updatedAt = nowIso;
+      domain.teachingBoard = board;
+      domain.updatedAt = nowIso;
+      return { pinned: true, note: structuredClone(note), boardNotesCount: board.notes.length };
     });
   }
 
@@ -1439,8 +1927,13 @@ export class StoreManager {
   ) {
     return this.mutate((store) => {
       const domain = store.domains.find((d) => d.id === (domainId ?? store.activeDomainId));
-      if (!domain) return { cleared: false };
-      if (!domain.teachingBoard) return { cleared: true };
+      if (!domain) return { cleared: false, archivedSnapshotId: null };
+      if (!domain.teachingBoard) return { cleared: true, target, archivedSnapshotId: null };
+      const nowIso = new Date().toISOString();
+      let archivedSnapshot: TeachingBoardSnapshot | null = null;
+      if ((target === 'all' || target === 'notes') && isBoardNonEmpty(domain.teachingBoard)) {
+        archivedSnapshot = archiveBoardIntoHistory(domain, nowIso);
+      }
       if (target === 'notes' || target === 'all') {
         domain.teachingBoard.notes = [];
       }
@@ -1450,9 +1943,407 @@ export class StoreManager {
       if (target === 'visuals' || target === 'all') {
         domain.teachingBoard.visuals = [];
       }
-      domain.teachingBoard.updatedAt = new Date().toISOString();
-      domain.updatedAt = domain.teachingBoard.updatedAt;
-      return { cleared: true, target };
+      domain.teachingBoard.updatedAt = nowIso;
+      domain.updatedAt = nowIso;
+      return { cleared: true, target, archivedSnapshotId: archivedSnapshot?.id ?? null };
+    });
+  }
+
+  public archiveBoard(args?: { domainId?: string; clearAfter?: boolean; title?: string }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args?.domainId ?? store.activeDomainId));
+      if (!domain) return { archived: false, snapshot: null, historyCount: 0 };
+      const nowIso = new Date().toISOString();
+      const snapshot = archiveBoardIntoHistory(domain, nowIso, args?.title);
+      if (snapshot && args?.clearAfter !== false && domain.teachingBoard) {
+        domain.teachingBoard.notes = [];
+        delete domain.teachingBoard.activeProblem;
+        domain.teachingBoard.visuals = [];
+        domain.teachingBoard.updatedAt = nowIso;
+        domain.updatedAt = nowIso;
+      } else if (snapshot) {
+        domain.updatedAt = nowIso;
+      }
+      return {
+        archived: Boolean(snapshot),
+        snapshot,
+        historyCount: domain.boardHistory?.length ?? 0,
+      };
+    });
+  }
+
+  public deleteBoardHistory(args: { snapshotId: string; domainId?: string }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain || !Array.isArray(domain.boardHistory)) {
+        return { deleted: false, historyCount: 0 };
+      }
+      const before = domain.boardHistory.length;
+      domain.boardHistory = domain.boardHistory.filter((s) => s.id !== args.snapshotId);
+      const deleted = domain.boardHistory.length !== before;
+      if (deleted) {
+        domain.updatedAt = new Date().toISOString();
+      }
+      return { deleted, historyCount: domain.boardHistory.length };
+    });
+  }
+
+  public ingestVisualFile(filePath: string) {
+    let absPath: string;
+    try {
+      absPath = path.resolve(filePath);
+      const st = fs.statSync(absPath);
+      if (!st.isFile() || st.size <= 0) {
+        return { ingested: false, reason: 'invalid-file' as const };
+      }
+    } catch {
+      return { ingested: false, reason: 'missing-file' as const };
+    }
+
+    return this.mutate((store) => {
+      const domain =
+        store.domains.find((d) => d.id === store.activeDomainId) ?? store.domains[0] ?? null;
+      if (!domain) {
+        return { ingested: false, reason: 'no-active-domain' as const };
+      }
+      const nowIso = new Date().toISOString();
+      const board: TeachingBoard = domain.teachingBoard
+        ? {
+            ...domain.teachingBoard,
+            notes: Array.isArray(domain.teachingBoard.notes) ? [...domain.teachingBoard.notes] : [],
+            visuals: [...domain.teachingBoard.visuals],
+          }
+        : { notes: [], visuals: [], updatedAt: nowIso };
+      const title = path.basename(absPath);
+      const visual: BoardVisual = {
+        id: genId('vis'),
+        title,
+        imagePath: absPath,
+        createdAt: nowIso,
+      };
+      const deduped = board.visuals.filter((v) => v.imagePath !== absPath);
+      deduped.push(visual);
+      board.visuals = deduped.slice(-MAX_BOARD_VISUALS);
+      board.updatedAt = nowIso;
+      domain.teachingBoard = board;
+      domain.updatedAt = nowIso;
+      return {
+        ingested: true,
+        domainId: domain.id,
+        imagePath: absPath,
+        visualCount: board.visuals.length,
+      };
+    });
+  }
+
+  public ingestInboxImageFile(filePath: string) {
+    let absPath: string;
+    try {
+      absPath = path.resolve(filePath);
+      const st = fs.statSync(absPath);
+      if (!st.isFile() || st.size <= 0) {
+        return { ingested: false, reason: 'invalid-file' as const };
+      }
+    } catch {
+      return { ingested: false, reason: 'missing-file' as const };
+    }
+
+    const nowIso = new Date().toISOString();
+    const filename = path.basename(absPath);
+    const inboxDir = path.join(this.dataDir, 'inbox');
+    const jsonlPath = path.join(inboxDir, 'items.jsonl');
+    let alreadyLogged = false;
+
+    if (fs.existsSync(jsonlPath)) {
+      try {
+        const lines = fs
+          .readFileSync(jsonlPath, 'utf8')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(-50);
+        for (const line of lines) {
+          try {
+            const parsed = JSON.parse(line) as { filePath?: string };
+            if (parsed.filePath && path.resolve(parsed.filePath) === absPath) {
+              alreadyLogged = true;
+              break;
+            }
+          } catch {
+            // skip malformed line
+          }
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+
+    return this.mutate((store) => {
+      const domain =
+        store.domains.find((d) => d.id === store.activeDomainId) ?? store.domains[0] ?? null;
+
+      let jsonlAppended = false;
+      if (!alreadyLogged) {
+        try {
+          fs.mkdirSync(inboxDir, { recursive: true });
+          const record = {
+            id: genId('inbox'),
+            source: 'feishu',
+            kind: 'image',
+            createdAt: nowIso,
+            filePath: absPath,
+            ...(domain ? { domainId: domain.id } : {}),
+          };
+          fs.appendFileSync(jsonlPath, `${JSON.stringify(record)}\n`, 'utf8');
+          jsonlAppended = true;
+        } catch {
+          // ignore append error
+        }
+      }
+
+      let boardUpdated = false;
+      let visualCount = 0;
+      if (domain) {
+        const board: TeachingBoard = domain.teachingBoard
+          ? {
+              ...domain.teachingBoard,
+              notes: Array.isArray(domain.teachingBoard.notes) ? [...domain.teachingBoard.notes] : [],
+              visuals: [...domain.teachingBoard.visuals],
+            }
+          : { notes: [], visuals: [], updatedAt: nowIso };
+        const visual: BoardVisual = {
+          id: genId('vis'),
+          title: `飞书照片 · ${filename}`,
+          imagePath: absPath,
+          caption: '来自飞书收件箱 · 待讲解',
+          createdAt: nowIso,
+        };
+        const deduped = board.visuals.filter((v) => v.imagePath !== absPath);
+        deduped.push(visual);
+        board.visuals = deduped.slice(-MAX_BOARD_VISUALS);
+        board.updatedAt = nowIso;
+        domain.teachingBoard = board;
+        domain.updatedAt = nowIso;
+        boardUpdated = true;
+        visualCount = board.visuals.length;
+      }
+
+      return {
+        ingested: true,
+        jsonlAppended,
+        boardUpdated,
+        domainId: domain?.id ?? null,
+        imagePath: absPath,
+        visualCount,
+      };
+    });
+  }
+
+  private findLatestInboxImagePath(): string | null {
+    const status = loadFeishuStatus(this.dataDir);
+    for (const item of status.recentItems) {
+      if (item.type === 'image' && item.imagePath && fs.existsSync(item.imagePath)) {
+        return path.resolve(item.imagePath);
+      }
+    }
+
+    const jsonlPath = path.join(this.dataDir, 'inbox', 'items.jsonl');
+    if (fs.existsSync(jsonlPath)) {
+      try {
+        const lines = fs
+          .readFileSync(jsonlPath, 'utf8')
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .reverse();
+        for (const line of lines) {
+          try {
+            const parsed = JSON.parse(line) as { kind?: string; filePath?: string };
+            if (parsed.kind === 'image' && parsed.filePath) {
+              const resolved = resolveLegacyInboxPath(this.dataDir, parsed.filePath);
+              if (resolved && fs.existsSync(resolved)) {
+                return path.resolve(resolved);
+              }
+            }
+          } catch {
+            // skip malformed line
+          }
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+
+    const imgDir = path.join(this.dataDir, 'inbox', 'images');
+    if (fs.existsSync(imgDir)) {
+      try {
+        const candidates = fs
+          .readdirSync(imgDir)
+          .filter((name) => !name.startsWith('.') && WATCH_IMAGE_EXTS.has(path.extname(name).toLowerCase()))
+          .map((name) => {
+            const full = path.join(imgDir, name);
+            try {
+              const st = fs.statSync(full);
+              return st.isFile() && st.size > 0 ? { full: path.resolve(full), mtimeMs: st.mtimeMs } : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((x): x is { full: string; mtimeMs: number } => Boolean(x))
+          .sort((a, b) => b.mtimeMs - a.mtimeMs);
+        if (candidates.length > 0) return candidates[0].full;
+      } catch {
+        // ignore readdir error
+      }
+    }
+    return null;
+  }
+
+  public pullLatestFeishuPhoto(domainId?: string) {
+    const imagePath = this.findLatestInboxImagePath();
+    if (!imagePath) {
+      return { pulled: false as const, message: '收件箱暂无飞书照片' };
+    }
+    const filename = path.basename(imagePath);
+    return this.mutate((store) => {
+      const domain =
+        store.domains.find((d) => d.id === (domainId ?? store.activeDomainId)) ??
+        store.domains[0] ??
+        null;
+      if (!domain) {
+        return { pulled: false as const, message: '请先创建或选择一个学习领域' };
+      }
+      const nowIso = new Date().toISOString();
+      const board: TeachingBoard = domain.teachingBoard
+        ? {
+            ...domain.teachingBoard,
+            notes: Array.isArray(domain.teachingBoard.notes) ? [...domain.teachingBoard.notes] : [],
+            visuals: [...domain.teachingBoard.visuals],
+          }
+        : { notes: [], visuals: [], updatedAt: nowIso };
+      const visual: BoardVisual = {
+        id: genId('vis'),
+        title: `飞书照片 · ${filename}`,
+        imagePath,
+        caption: '来自飞书收件箱 · 待讲解',
+        createdAt: nowIso,
+      };
+      const deduped = board.visuals.filter((v) => v.imagePath !== imagePath);
+      deduped.push(visual);
+      board.visuals = deduped.slice(-MAX_BOARD_VISUALS);
+      board.activeProblem = {
+        title: '飞书拍照题目',
+        stem: '已从飞书收件箱拉取最新照片，点击下方「让 AI 讲这题」即可开始分步引导。',
+        constants: [filename],
+        currentStep: '待复述题干与拆解',
+        updatedAt: nowIso,
+      };
+      board.updatedAt = nowIso;
+      domain.teachingBoard = board;
+      domain.lastInboxAckAt = nowIso;
+      domain.updatedAt = nowIso;
+      return { pulled: true as const, imagePath, filename, domainId: domain.id };
+    });
+  }
+
+  public syncActiveNodeToBoard(domainId?: string, nodeId?: string) {
+    return this.mutate((store) => {
+      const domain =
+        store.domains.find((d) => d.id === (domainId ?? store.activeDomainId)) ??
+        store.domains[0] ??
+        null;
+      if (!domain) {
+        return { synced: false as const, message: '请先创建或选择一个学习领域' };
+      }
+      const node =
+        (nodeId ? domain.nodes.find((n) => n.id === nodeId) : undefined) ??
+        domain.nodes.find((n) => n.status === 'learning') ??
+        domain.nodes.find((n) => n.status === 'needs-review') ??
+        domain.nodes.find((n) => n.status === 'todo') ??
+        domain.nodes[0] ??
+        null;
+      if (!node) {
+        return { synced: false as const, message: '当前领域暂无可同步节点' };
+      }
+
+      const nowIso = new Date().toISOString();
+      if (isBoardNonEmpty(domain.teachingBoard)) {
+        archiveBoardIntoHistory(domain, nowIso);
+      }
+
+      const summaryText = node.summary?.trim() || '';
+      const notesText = node.notes?.trim() || '';
+      const dependsOn = Array.isArray(node.dependsOn) ? node.dependsOn : [];
+      const firstPrinciples = Array.isArray(domain.firstPrinciples) ? domain.firstPrinciples : [];
+      const phaseLabel = node.phase ?? 1;
+      const masteryLabel = node.masteryLevel ?? 0;
+      const domainTricks = Array.isArray(domain.tricks) ? domain.tricks : [];
+      const matchingTricks = sortTricksByPriority(domainTricks.filter((t) => t.nodeId === node.id));
+      const boardNotes: BoardNote[] = [];
+      if (matchingTricks[0]) {
+        boardNotes.push({
+          id: genId('note'),
+          title: matchingTricks[0].title,
+          content: formatTrickNoteContent(matchingTricks[0]),
+          kind: 'trick',
+          createdAt: nowIso,
+        });
+      }
+      boardNotes.push({
+        id: genId('note'),
+        title: node.title,
+        content:
+          summaryText ||
+          notesText ||
+          `当前阶段第 ${phaseLabel} 步，待展开核心直觉与例题。`,
+        kind: 'concept',
+        createdAt: nowIso,
+      });
+
+      if (summaryText && notesText && notesText !== summaryText) {
+        boardNotes.push({
+          id: genId('note'),
+          title: '学习笔记',
+          content: notesText,
+          kind: 'step',
+          createdAt: nowIso,
+        });
+      } else if (dependsOn.length > 0) {
+        const depTitles = dependsOn
+          .map((depId) => domain.nodes.find((n) => n.id === depId)?.title ?? depId)
+          .filter(Boolean);
+        if (depTitles.length > 0) {
+          boardNotes.push({
+            id: genId('note'),
+            title: '前置依赖',
+            content: depTitles.join(' → '),
+            kind: 'step',
+            createdAt: nowIso,
+          });
+        }
+      } else if (firstPrinciples[0]) {
+        const fp = firstPrinciples[0];
+        boardNotes.push({
+          id: genId('note'),
+          title: fp.title,
+          content: fp.coreIdea,
+          kind: 'formula',
+          createdAt: nowIso,
+        });
+      }
+
+      const prevVisuals = domain.teachingBoard?.visuals ? [...domain.teachingBoard.visuals] : [];
+      const prevProblem = domain.teachingBoard?.activeProblem;
+      domain.teachingBoard = {
+        mainlineGoal: `${node.title}（阶段 ${phaseLabel} · 掌握度 ${masteryLabel}/5）`,
+        mainlineNodeId: node.id,
+        notes: boardNotes,
+        ...(prevProblem ? { activeProblem: prevProblem } : {}),
+        visuals: prevVisuals,
+        updatedAt: nowIso,
+      };
+      domain.updatedAt = nowIso;
+      return { synced: true as const, domainId: domain.id, nodeId: node.id, nodeTitle: node.title };
     });
   }
 

@@ -1,0 +1,11 @@
+{
+  "enkyklios-board-safeguard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./hooks/stop-safeguard.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

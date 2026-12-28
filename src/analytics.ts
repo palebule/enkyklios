@@ -520,6 +520,27 @@ export function buildMarkdownReport(
         lines.push(`- \`${s.date}\`（${s.durationMinutes} min，${s.source}）：收获 ${s.takeaways.join('；') || '—'}${s.stuckPoints.length ? ` ｜ 卡点：${s.stuckPoints.join('；')}` : ''}`);
       }
     }
+
+    const savedTricks = (Array.isArray(domain.tricks) ? domain.tricks : []).filter(
+      (t) => t.status !== 'draft'
+    );
+    if (savedTricks.length > 0) {
+      const sortedTricks = [...savedTricks].sort((a, b) => {
+        const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+        if (pinDiff !== 0) return pinDiff;
+        return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+      });
+      lines.push('');
+      lines.push(`## 💡 口诀与避坑速查本`);
+      for (const t of sortedTricks) {
+        const meta: string[] = [];
+        if (t.boundary?.trim()) meta.push(`适用边界：${t.boundary.trim()}`);
+        if (t.source?.trim()) meta.push(`出处：${t.source.trim()}`);
+        const pinMark = t.pinned ? '⭐ ' : '';
+        const suffix = meta.length > 0 ? `（${meta.join(' ｜ ')}）` : '';
+        lines.push(`- ${pinMark}**${t.title}**：${t.oneLiner}${suffix}`);
+      }
+    }
   }
 
   lines.push('');

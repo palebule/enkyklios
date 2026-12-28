@@ -253,7 +253,50 @@ export interface BoardVisual {
   imageDataUrl?: string;
 }
 
-export type BoardNoteKind = 'formula' | 'concept' | 'step' | 'warning';
+export type BoardNoteKind = 'formula' | 'concept' | 'step' | 'warning' | 'trick';
+
+export type TrickKind = 'mnemonic' | 'analogy' | 'shortcut' | 'pitfall';
+export type TrickStatus = 'saved' | 'draft';
+
+export interface TrickCard {
+  id: string;
+  nodeId?: string;
+  kind: TrickKind;
+  title: string;
+  oneLiner: string;
+  detail?: string;
+  boundary?: string;
+  source?: string;
+  pinned?: boolean;
+  status?: TrickStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResearchCue {
+  shouldSearch: boolean;
+  reason?: 'core-hard-no-trick' | 'repeated-mistakes';
+  targetNodeId?: string;
+  targetNodeTitle?: string;
+  archetype?: Archetype;
+}
+
+export type BiliSourceKind = 'subtitle' | 'whisper' | 'comments-fallback';
+
+export interface BiliDigest {
+  bvid: string;
+  title: string;
+  author: string;
+  url: string;
+  timeRange?: string;
+  totalDurationSec?: number;
+  nextTimeRange?: string;
+  transcript: string;
+  contactSheetPath?: string;
+  sourceKind: BiliSourceKind;
+  fetchedAt: string;
+  note?: string;
+}
 
 export interface BoardNote {
   id: string;
@@ -270,6 +313,24 @@ export interface TeachingBoard {
   activeProblem?: BoardProblem;
   visuals: BoardVisual[];
   updatedAt: string;
+}
+
+export interface TeachingBoardSnapshot {
+  id: string;
+  title: string;
+  savedAt: string;
+  mainlineGoal?: string;
+  notes: BoardNote[];
+  activeProblem?: BoardProblem;
+  visuals: BoardVisual[];
+}
+
+export interface BoardStatus {
+  state: 'empty' | 'fresh' | 'stale';
+  visualCount: number;
+  pendingInboxCount: number;
+  notesCount: number;
+  updatedAt: string | null;
 }
 
 export interface InboxPreviewItem {
@@ -314,6 +375,9 @@ export interface LearningDomain {
   mistakes: MistakeRecord[];
   sessions: StudySession[];
   teachingBoard?: TeachingBoard;
+  boardHistory?: TeachingBoardSnapshot[];
+  tricks?: TrickCard[];
+  lastInboxAckAt?: string;
 }
 
 export interface AppStore {

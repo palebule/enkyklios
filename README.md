@@ -24,15 +24,15 @@ Most people don't fail to learn because they lack intelligence. They stall becau
 
 - **6 Universal Subject Archetypes**: Covers `formal-deductive`, `conceptual-system`, `memory-linguistic`, `procedural-build`, `creative-expression`, and `embodied-practice` (with guided Drill cards & self-check rubrics).
 - **Barrier-Breaking Decomposition**: Separates *fake difficulty* (jargon/notation) from *real difficulty* (core intuition), translates buzzwords into plain language, and rebuilds the roadmap from intuition first.
-- **Anti-Drift Mainline Anchor**: Every tutoring turn stays compact (<=250 chars, 1 step at a time) and ends with a minimal mainline anchor (`📍 主线：XX → 下一步：YY`). If side-questions run past 2 rounds, the tutor proactively checks whether to return to the mainline.
-- **Live Teaching Board (Side-Pane HUD)**: Not just another dashboard — a live board you actually keep open while studying:
-  - Always-on mainline goal & mastery bar
-  - **Active problem card** (stem, known constants, current stuck step)
-  - **AI visual gallery** (e.g., `matplotlib` plots synced directly with click-to-zoom lightbox)
+- **Anti-Drift Mainline Anchor**: Every tutoring turn advances 1 cognitive point or derivation step at a time with 1 core question — prioritizing logical coherence and thoroughness over arbitrary length caps — and ends with a minimal mainline anchor (`📍 主线：XX → 下一步：YY`). If side-questions run past 2 rounds, the tutor proactively checks whether to return to the mainline.
+- **Standalone Teaching Chalkboard (Side-Pane Default)**: The side pane opens directly to a dedicated **Live Chalkboard** page — separate from the Study Workbench, so board notes and dashboards never get mixed together:
+  - Toggle freely between **Chalkboard** and **Warm Notebook Paper**, with **Board History** paging and archiving
+  - Always-on mainline goal & mastery bar, standard LaTeX math/matrices/formulas (no raw `[[1,1],[0,-1]]` or space-aligned plain-text matrices), and active problem cards (stem, known constants, current stuck step)
+  - **AI visual gallery** — every generated `matplotlib` PNG plot is synced straight to the chalkboard in the same turn via `open_enkyklios({ boardUpdate: { addVisual: ... } })` with click-to-zoom lightbox and history recall
   - **Optional mobile photo inbox** (click to zoom or ask AI to solve it in one tap)
   - **1-click reset & demo mode** (clean empty start by default; no hardcoded clutter)
 - **Attention Rhythm & Flexible Time Capsules**: Logs 1–10 attention scores, adjusts load across 4 cognitive bands, schedules focus/rest reminders, and offers guilt-free **`5m` / `20m` / `45m+`** capsules.
-- **Strict Proposal Gate & Zero Context Bloat**: Keeps **strictly 4 model-visible tools** (`open_enkyklios`, `get_learning_context`, `save_learning_plan`, `commit_learning_update`). All 14 UI interactions are `visibility: ["app"]` with zero conversation token overhead. Core learner preferences are never silently overwritten.
+- **Strict Proposal Gate & Zero Context Bloat**: Keeps **strictly 4 model-visible tools** (`open_enkyklios`, `get_learning_context`, `save_learning_plan`, `commit_learning_update`). All 16 UI interactions are `visibility: ["app"]` with zero conversation token overhead. Core learner preferences are never silently overwritten.
 - **Web-Grounded De-Barrier Teaching**: Can ground explanations in authoritative web sources via `search_web`, translated into plain analogies with citations.
 
 ## 1-Minute Quick Start
@@ -66,13 +66,13 @@ Enkyklios identifies the subject archetype (`formal-deductive`), asks 5 quick pr
 ### 2. Stay on Track + Live Teaching Board Sync
 > **You**: "Why does `Ksp` ignore solid concentration?" *(side-question #3)*
 
-- Enkyklios replies in short, digestible steps (`<=250 chars`, 1 step at a time).
+- Enkyklios walks through **1 cognitive point or derivation step at a time** with 1 core question — prioritizing logical clarity and thoroughness with no arbitrary character cap.
 - Every turn ends with a minimal anchor:
   ```text
   📍 主线：沉淀溶解平衡计算 → 下一步：列 Ksp 表达式
   ```
 - After 2 consecutive side-question turns, it proactively asks: *"Shall we return to the mainline, or keep digging deeper?"*
-- Worked problems (stem, constants, current stuck step) and `matplotlib` plots are synced straight to the **Live Teaching Board** side pane with click-to-zoom lightbox — no scrolling up through chat history.
+- Concepts, standard LaTeX formulas/matrices, active problem cards (stem, constants, current stuck step), and every `matplotlib` PNG plot are proactively synced via `open_enkyklios(boardUpdate=...)` to the standalone **Chalkboard** side pane (separate from the Workbench, with Chalkboard / Notebook Paper toggle and Board History paging) with click-to-zoom lightbox — no scrolling up through chat history.
 
 ### 3. Attention-Aware Flexible Time Capsules (`5m` / `20m` / `45m+`)
 > **You**: "I only have 20 minutes tonight, and my focus is around 4/10."
@@ -97,7 +97,7 @@ enkyklios/
 │   ├── onboard-and-decompose/
 │   ├── socratic-tutor/
 │   └── quiz-review/
-├── src/                       # TypeScript MCP server (4 model tools + 14 app tools)
+├── src/                       # TypeScript MCP server (4 model tools + 16 app tools)
 │   ├── server.ts
 │   ├── store.ts               # Atomic JSON persistence, board sync, Feishu preview
 │   ├── tools.ts

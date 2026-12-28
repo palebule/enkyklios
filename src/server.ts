@@ -13,6 +13,7 @@ import {
 import util from 'node:util';
 import { StoreManager } from './store.ts';
 import { maybeStartFeishuBridge } from './feishu-bridge.ts';
+import { startDataWatchers } from './watcher.ts';
 import {
   APP_MIME_TYPE,
   APP_RESOURCE_URI,
@@ -99,8 +100,8 @@ async function main() {
       resources: [
         {
           uri: APP_RESOURCE_URI,
-          name: 'Enkyklios 随堂白板',
-          description: 'Enkyklios 交互式随堂白板与学习工作台（单文件自包含 MCP App）',
+          name: 'Enkyklios 独立大黑板',
+          description: 'Enkyklios 独立大黑板专属页面（默认展示大黑板，支持墨绿黑板/暖米白笔记纸切换与历史板书翻页）与独立学习工作台（单文件自包含 MCP App）',
           mimeType: APP_MIME_TYPE,
           _meta: {
             ui: {
@@ -135,6 +136,24 @@ async function main() {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  // Start lightweight non-blocking directory watchers for visuals/ and inbox/images/.
+  const watchers = startDataWatchers(store, dataDir);
+  const cleanupWatchers = () => {
+    watchers.close();
+  };
+  const cleanupAndExit = () => {
+    cleanupWatchers();
+    process.exit(0);
+  };
+  const prevOnClose = transport.onclose;
+  transport.onclose = () => {
+    cleanupWatchers();
+    prevOnClose?.();
+  };
+  process.once('SIGINT', cleanupAndExit);
+  process.once('SIGTERM', cleanupAndExit);
+  process.once('exit', cleanupWatchers);
 
   // Optional: start Feishu WebSocket long-connection bridge if configured.
   maybeStartFeishuBridge(store, dataDir);

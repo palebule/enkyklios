@@ -13,6 +13,7 @@ class StdioMcpClient {
   constructor(dataDir) {
     this.proc = spawn('node', [SERVER_PATH, `--data-dir=${dataDir}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ENKYKLIOS_DISABLE_BILI_PREFETCH: '1' },
     });
     this.nextId = 1;
     this.pending = new Map();
@@ -79,7 +80,7 @@ class StdioMcpClient {
 }
 
 describe('MCP Server stdio smoke test', () => {
-  it('passes initialize, tools/list (strictly 4 model-visible + 14 app-only), resources/read, and tool calls', async () => {
+  it('passes initialize, tools/list (strictly 4 model-visible + 23 app-only), resources/read, and tool calls', async () => {
     assert.ok(fs.existsSync(SERVER_PATH), 'dist/server.mjs must exist (run npm run build first)');
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'enkyklios-smoke-'));
     const client = new StdioMcpClient(tmpDir);
@@ -110,7 +111,9 @@ describe('MCP Server stdio smoke test', () => {
         modelVisible.map((t) => t.name).sort(),
         ['commit_learning_update', 'get_learning_context', 'open_enkyklios', 'save_learning_plan']
       );
-      assert.equal(appOnly.length, 14);
+      assert.equal(appOnly.length, 23);
+      assert.ok(appOnly.some((t) => t.name === 'app_import_bili'));
+      assert.ok(appOnly.some((t) => t.name === 'app_bili_auth'));
 
       // Verify open_enkyklios entrypoints
       const openTool = tools.find((t) => t.name === 'open_enkyklios');
@@ -179,6 +182,11 @@ describe('MCP Server stdio smoke test', () => {
       assert.ok(!ctxRes.isError);
       assert.equal(ctxRes.structuredContent.domains.length, 2);
       assert.equal(ctxRes.structuredContent.timeCapsules.length, 3);
+      assert.ok(ctxRes.structuredContent.boardStatus);
+      assert.equal(ctxRes.structuredContent.boardStatus.state, 'fresh');
+      assert.equal(ctxRes.structuredContent.activeDomain.biliDigest, null);
+      assert.equal(typeof ctxRes.structuredContent.boardStatus.visualCount, 'number');
+      assert.equal(typeof ctxRes.structuredContent.boardStatus.pendingInboxCount, 'number');
       for (const q of ctxRes.structuredContent.activeDomain.quizzes) {
         assert.equal('answer' in q, false);
         assert.equal('explanation' in q, false);
@@ -190,11 +198,69 @@ describe('MCP Server stdio smoke test', () => {
       assert.equal(stateRes.structuredContent.store.domains.length, 2);
       assert.ok(stateRes.structuredContent.feishuStatus);
 
+      const biliAuthRes = await client.request('tools/call', {
+        name: 'app_bili_auth',
+        arguments: { action: 'status' },
+      });
+      assert.ok(!biliAuthRes.isError);
+      assert.equal(biliAuthRes.structuredContent.auth.loggedIn, false);
+
       const clearBoardRes = await client.request('tools/call', {
         name: 'app_clear_board',
         arguments: { target: 'all' },
       });
       assert.ok(!clearBoardRes.isError);
+      assert.ok(clearBoardRes.structuredContent.archivedSnapshotId);
+
+      // Test app_archive_board and app_delete_board_history
+      await client.request('tools/call', {
+        name: 'open_enkyklios',
+        arguments: {
+          boardUpdate: {
+            mainlineGoal: '历史测试页',
+            notes: [{ kind: 'concept', title: '测试', content: '归档内容' }],
+          },
+        },
+      });
+      const archiveRes = await client.request('tools/call', {
+        name: 'app_archive_board',
+        arguments: { clearAfter: true },
+      });
+      assert.ok(!archiveRes.isError);
+      assert.equal(archiveRes.structuredContent.archived, true);
+      const snapId = archiveRes.structuredContent.snapshot.id;
+      const delHistRes = await client.request('tools/call', {
+        name: 'app_delete_board_history',
+        arguments: { snapshotId: snapId },
+      });
+      assert.ok(!delHistRes.isError);
+      assert.equal(delHistRes.structuredContent.deleted, true);
+
+      // Test UI takeover app-only tools
+      const syncNodeRes = await client.request('tools/call', {
+        name: 'app_sync_active_node_to_board',
+        arguments: {},
+      });
+      assert.ok(!syncNodeRes.isError);
+      assert.equal(syncNodeRes.structuredContent.synced, true);
+
+      const emptyPullRes = await client.request('tools/call', {
+        name: 'app_pull_latest_feishu_photo',
+        arguments: {},
+      });
+      assert.ok(!emptyPullRes.isError);
+      assert.equal(emptyPullRes.structuredContent.pulled, false);
+
+      const inboxImgDir = path.join(tmpDir, 'inbox', 'images');
+      fs.mkdirSync(inboxImgDir, { recursive: true });
+      fs.writeFileSync(path.join(inboxImgDir, 'smoke.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const pullRes = await client.request('tools/call', {
+        name: 'app_pull_latest_feishu_photo',
+        arguments: {},
+      });
+      assert.ok(!pullRes.isError);
+      assert.equal(pullRes.structuredContent.pulled, true);
+      assert.equal(pullRes.structuredContent.filename, 'smoke.png');
 
       const quizRes = await client.request('tools/call', {
         name: 'app_submit_quiz_answer',
@@ -214,6 +280,96 @@ describe('MCP Server stdio smoke test', () => {
         arguments: { scope: 'all' },
       });
       assert.match(reportRes.structuredContent.markdown, /Enkyklios · 进度报告/);
+
+      // Exercise Phase 1 trick tools & context fields
+      const trickPlanRes = await client.request('tools/call', {
+        name: 'save_learning_plan',
+        arguments: {
+          kind: 'trick',
+          payload: {
+            tricks: [
+              {
+                nodeId: 'la-n2',
+                kind: 'analogy',
+                title: '矩阵就是动作',
+                oneLiner: '左乘矩阵等于扭曲整个坐标网格',
+                boundary: '仅限线性变换（原点不动）',
+                source: '3B1B',
+              },
+            ],
+          },
+        },
+      });
+      assert.ok(!trickPlanRes.isError);
+      assert.equal(trickPlanRes.structuredContent.addedTrickIds.length, 1);
+      const savedTrickId = trickPlanRes.structuredContent.addedTrickIds[0];
+
+      const commitTrickRes = await client.request('tools/call', {
+        name: 'commit_learning_update',
+        arguments: {
+          trickAdditions: [
+            {
+              nodeId: 'la-n2',
+              kind: 'mnemonic',
+              title: '列看基向量',
+              oneLiner: '矩阵的每一列就是基向量变换后的去向',
+              pinned: true,
+            },
+            // duplicate should be ignored
+            {
+              nodeId: 'la-n2',
+              kind: 'analogy',
+              title: '矩阵就是动作',
+              oneLiner: '左乘矩阵等于扭曲整个坐标网格',
+            },
+          ],
+        },
+      });
+      assert.ok(!commitTrickRes.isError);
+      assert.equal(commitTrickRes.structuredContent.tricksAdded, 1);
+
+      const trickCtxRes = await client.request('tools/call', {
+        name: 'get_learning_context',
+        arguments: {},
+      });
+      assert.ok(!trickCtxRes.isError);
+      assert.ok(trickCtxRes.structuredContent.activeDomain.researchCue);
+      assert.equal(typeof trickCtxRes.structuredContent.activeDomain.researchCue.shouldSearch, 'boolean');
+      assert.equal(trickCtxRes.structuredContent.activeDomain.tricksCount, 2);
+      assert.ok(Array.isArray(trickCtxRes.structuredContent.activeDomain.activeNodeTricks));
+      assert.equal(trickCtxRes.structuredContent.activeDomain.pinnedTricks.length, 1);
+
+      const appSaveTrickRes = await client.request('tools/call', {
+        name: 'app_save_trick',
+        arguments: {
+          id: savedTrickId,
+          pinned: true,
+          status: 'saved',
+          boundary: '仅限线性变换，平移需齐次坐标',
+        },
+      });
+      assert.ok(!appSaveTrickRes.isError);
+      assert.equal(appSaveTrickRes.structuredContent.created, false);
+      assert.equal(appSaveTrickRes.structuredContent.trick.pinned, true);
+      assert.ok(appSaveTrickRes.structuredContent.state);
+
+      const pinTrickRes = await client.request('tools/call', {
+        name: 'app_pin_trick_to_board',
+        arguments: { trickId: savedTrickId },
+      });
+      assert.ok(!pinTrickRes.isError);
+      assert.equal(pinTrickRes.structuredContent.pinned, true);
+      assert.equal(pinTrickRes.structuredContent.note.kind, 'trick');
+      assert.ok(pinTrickRes.structuredContent.state);
+
+      const delTrickRes = await client.request('tools/call', {
+        name: 'app_delete_trick',
+        arguments: { trickId: savedTrickId },
+      });
+      assert.ok(!delTrickRes.isError);
+      assert.equal(delTrickRes.structuredContent.deleted, true);
+      assert.equal(delTrickRes.structuredContent.totalTricks, 1);
+      assert.ok(delTrickRes.structuredContent.state);
 
       // Ensure store.json persisted cleanly
       assert.ok(fs.existsSync(path.join(tmpDir, 'store.json')));

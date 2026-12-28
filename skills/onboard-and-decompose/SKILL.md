@@ -39,4 +39,4 @@ description: 首次初始化学习画像（5 个精简维度），并对新主�
    - **`firstPrinciples`**：提炼 3–7 条底层规律（`title`, `coreIdea`, `whyItMatters`, `commonMisconception`）。
    - **`nodes`（反直觉重排阶段路线图）**：按 `intuition → model → principle → formal → edge-case → drill` 排序，标注 `difficultyKind`（`easy-once-seen` / `core-hard`）与 `phase`。
 3. 若为 `embodied-practice` 或需要实操巩固，补写 1–2 张 `kind: "drill"` 训练处方卡。
-4. 完成后调用 `open_enkyklios` 引导用户在随堂白板面板中查看并体验。
+4. 完成后主动调用 `open_enkyklios({ boardUpdate: { mainlineGoal, notes: [...] } })`，将本领域主线目标与破壁概览写上侧边栏**独立大黑板专属页面**（支持黑板/笔记纸切换与历史板书翻页；完整破壁卡与路线图可在侧边栏切换到「工作台」查看）。
