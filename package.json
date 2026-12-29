@@ -26,8 +26,9 @@
   "scripts": {
     "build:server": "esbuild src/server.ts --bundle --platform=node --target=node20 --format=esm --external:@larksuiteoapi/node-sdk --outfile=dist/server.mjs --banner:js=\"import { createRequire as __lcCreateRequire } from 'node:module'; const require = __lcCreateRequire(import.meta.url);\"",
     "build:bili-cli": "esbuild src/bili-cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/bili-cli.mjs --banner:js=\"import { createRequire as __lcCreateRequire } from 'node:module'; const require = __lcCreateRequire(import.meta.url);\"",
+    "build:hook": "esbuild src/hooks/stop-safeguard.ts --bundle --platform=node --target=node20 --format=esm --outfile=dist/stop-safeguard.mjs",
     "build:ui": "vite build",
-    "build": "npm run build:server && npm run build:bili-cli && npm run build:ui",
+    "build": "npm run build:server && npm run build:bili-cli && npm run build:hook && npm run build:ui",
     "typecheck": "tsc --noEmit",
     "test:unit": "node --test test/store.test.ts test/bili-ingest.test.ts test/feishu-bridge.test.ts test/ui-helpers.test.ts",
     "test:smoke": "node --test test/mcp-smoke.test.mjs",

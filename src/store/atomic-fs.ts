@@ -173,3 +173,39 @@ export function writeTextFileAtomic(
     throw err;
   }
 }
+
+export function copyFileAtomic(srcPath: string, destPath: string): void {
+  const dir = path.dirname(destPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = buildAtomicTempPath(destPath);
+  let fd: number | null = null;
+  try {
+    const content = fs.readFileSync(srcPath);
+    fd = fs.openSync(tmpPath, 'wx', 0o600);
+    fs.writeFileSync(fd, content);
+    try {
+      fs.fsyncSync(fd);
+    } catch {
+      // Virtual or tmp filesystems may not support fsync on regular files
+    }
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, destPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore secondary close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore secondary unlink error
+    }
+    throw err;
+  }
+}
