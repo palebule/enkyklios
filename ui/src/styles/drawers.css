@@ -1,0 +1,501 @@
+/* History drawer */
+.cb-history-drawer {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.cb-history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.cb-history-empty {
+  font-size: 11.5px;
+  opacity: 0.65;
+  padding: 8px 0;
+}
+
+.cb-history-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.cb-history-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 6px;
+  border-bottom: 1px dashed transparent;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.cb-history-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cb-history-idx {
+  font-size: 10.5px;
+  font-weight: 700;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.cb-history-title {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-history-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  opacity: 0.68;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.cb-history-del {
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 3px;
+  opacity: 0.7;
+}
+
+.cb-history-del:hover {
+  opacity: 1;
+  color: #ffb3b3;
+}
+
+/* Trick notebook drawer */
+.cb-trick-drawer {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.cb-trick-head {
+  gap: 8px;
+}
+
+.cb-trick-head-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Compact Bilibili manual fallback bar */
+.cb-bili-bar {
+  border: 1px dashed transparent;
+  border-radius: 7px;
+  padding: 4px 8px;
+}
+
+.cb-bili-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.cb-bili-summary::-webkit-details-marker {
+  display: none;
+}
+
+.cb-bili-summary::before {
+  content: '▸';
+  font-size: 10px;
+  opacity: 0.7;
+  margin-right: 2px;
+  transition: transform 140ms var(--ease);
+}
+
+.cb-bili-bar[open] .cb-bili-summary::before {
+  transform: rotate(90deg);
+}
+
+.cb-bili-summary > span:first-child {
+  margin-right: auto;
+}
+
+.cb-bili-badge {
+  font-size: 10px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cb-bili-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.cb-bili-input {
+  flex: 1;
+  min-width: 0;
+  height: 25px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  font-size: 11px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 140ms var(--ease);
+}
+
+.cb-bili-input:disabled {
+  opacity: 0.55;
+}
+
+.cb-bili-range {
+  flex: 0 0 92px;
+  width: 92px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cb-bili-submit-btn {
+  height: 25px;
+  padding: 0 9px;
+  flex-shrink: 0;
+}
+
+.cb-bili-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11px;
+}
+
+.cb-bili-result-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-bili-extract-btn {
+  flex-shrink: 0;
+}
+
+.cb-bili-auth-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed rgba(128, 128, 128, 0.24);
+}
+
+.cb-bili-auth-status {
+  font-size: 11px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-bili-qr-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.cb-bili-qr-img {
+  width: 112px;
+  height: 112px;
+  border-radius: 6px;
+  background: #ffffff;
+  flex-shrink: 0;
+  display: block;
+}
+
+.cb-bili-qr-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cb-bili-qr-msg {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.cb-bili-qr-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cb-bili-top-btn {
+  white-space: nowrap;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cb-bili-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cb-bili-drawer-logged {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cb-bili-auth-error {
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.cb-trick-scope {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  gap: 2px;
+}
+
+.cb-trick-scope-btn {
+  border: none;
+  background: transparent;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms var(--ease), color 140ms var(--ease);
+}
+
+.cb-trick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cb-trick-card {
+  border: 1px solid transparent;
+  border-left: 3px solid transparent;
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cb-trick-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cb-trick-card-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cb-trick-kind-pill {
+  font-size: 10px;
+  font-weight: 750;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.cb-trick-title {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.cb-trick-status-draft {
+  font-size: 9.5px;
+  font-weight: 750;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+}
+
+.cb-trick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cb-trick-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.3;
+  transition: background 140ms var(--ease), opacity 140ms var(--ease);
+}
+
+.cb-trick-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.cb-trick-star-btn {
+  padding: 2px 5px;
+  font-size: 11px;
+}
+
+.cb-trick-del-btn {
+  padding: 0 3px;
+}
+
+.cb-trick-oneliner {
+  font-size: 12.5px;
+  line-height: 1.55;
+  gap: 4px;
+}
+
+.cb-trick-oneliner .bt-math-block {
+  padding: 6px 8px;
+  margin: 2px 0;
+}
+
+.cb-trick-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.cb-trick-meta-line strong {
+  font-weight: 700;
+}
+
+/* ── Bilibili Runtime Deps & Diagnostics ── */
+.cb-bili-deps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.cb-bili-dep-pill {
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(238, 242, 233, 0.8);
+}
+
+.cb-bili-dep-pill.is-ok {
+  border-color: rgba(134, 239, 172, 0.4);
+  background: rgba(34, 197, 94, 0.14);
+  color: #bbf7d0;
+}
+
+.cb-bili-dep-pill.is-warn {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.cb-bili-diag {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.2);
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cb-bili-diag.is-error {
+  border-color: rgba(248, 113, 113, 0.48);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fee2e2;
+}
+
+.cb-bili-diag.is-warn {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fef3c7;
+}
+
+.cb-bili-diag.is-info {
+  border-color: rgba(147, 197, 253, 0.4);
+  background: rgba(59, 130, 246, 0.12);
+  color: #dbeafe;
+}
+
+.cb-bili-diag-head {
+  font-weight: 700;
+}
+
+.cb-bili-diag-hint {
+  font-size: 11px;
+  opacity: 0.88;
+}
