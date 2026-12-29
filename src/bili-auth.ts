@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import QRCode from 'qrcode';
+import { writeTextFileAtomic } from './store/atomic-fs.ts';
 
 const BILI_HEADERS = {
   'User-Agent':
@@ -41,13 +42,6 @@ export function getBiliAuthJsonPath(dataDir: string): string {
 
 export function getBiliCookieFilePath(dataDir: string): string {
   return path.join(dataDir, 'bili_cookies.txt');
-}
-
-function writeAtomic(filePath: string, content: string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
 }
 
 function parseSetCookieLines(setCookies: string[]): Map<string, string> {
@@ -241,8 +235,8 @@ export async function pollBiliQrCode(dataDir: string, qrcodeKey: string): Promis
     savedAt,
   };
 
-  writeAtomic(getBiliCookieFilePath(dataDir), buildNetscapeCookiesFile(cookies));
-  writeAtomic(getBiliAuthJsonPath(dataDir), JSON.stringify(stored, null, 2));
+  writeTextFileAtomic(getBiliCookieFilePath(dataDir), buildNetscapeCookiesFile(cookies));
+  writeTextFileAtomic(getBiliAuthJsonPath(dataDir), JSON.stringify(stored, null, 2));
 
   return {
     status: 'confirmed',
@@ -278,19 +272,58 @@ export function getBiliAuthStatus(dataDir: string): BiliAuthState {
   }
 }
 
-export function getBiliCookieHeader(dataDir?: string): string | null {
-  if (!dataDir) return null;
+function parseNetscapeCookieHeader(filePath: string): string | null {
   try {
-    const jsonPath = getBiliAuthJsonPath(dataDir);
-    if (!fs.existsSync(jsonPath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as StoredBiliAuth;
-    if (parsed && typeof parsed.cookieHeader === 'string' && parsed.cookieHeader.trim()) {
-      return parsed.cookieHeader.trim();
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const pairs: string[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || (trimmed.startsWith('#') && !trimmed.startsWith('#HttpOnly_'))) continue;
+      const body = trimmed.startsWith('#HttpOnly_') ? trimmed.slice('#HttpOnly_'.length) : trimmed;
+      const cols = body.split('\t');
+      if (cols.length < 7) continue;
+      const name = cols[5]?.trim();
+      const value = cols[6]?.trim();
+      if (name && value) pairs.push(`${name}=${value}`);
     }
-    return null;
+    return pairs.length > 0 ? pairs.join('; ') : null;
   } catch {
     return null;
   }
+}
+
+export function getBiliCookieHeader(dataDir?: string): string | null {
+  if (!dataDir) return null;
+  const jsonPath = getBiliAuthJsonPath(dataDir);
+  const cookiePath = getBiliCookieFilePath(dataDir);
+  let jsonHeader: string | null = null;
+  let jsonMtime = 0;
+  let cookieMtime = 0;
+  try {
+    if (fs.existsSync(jsonPath)) {
+      jsonMtime = fs.statSync(jsonPath).mtimeMs;
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as StoredBiliAuth;
+      if (parsed && typeof parsed.cookieHeader === 'string' && parsed.cookieHeader.trim()) {
+        jsonHeader = parsed.cookieHeader.trim();
+      }
+    }
+  } catch {
+    // ignore malformed json and fall back to bili_cookies.txt
+  }
+  try {
+    if (fs.existsSync(cookiePath)) {
+      cookieMtime = fs.statSync(cookiePath).mtimeMs;
+    }
+  } catch {
+    // ignore stat error
+  }
+  if (cookieMtime > 0 && (!jsonHeader || cookieMtime > jsonMtime)) {
+    const fileHeader = parseNetscapeCookieHeader(cookiePath);
+    if (fileHeader) return fileHeader;
+  }
+  if (jsonHeader) return jsonHeader;
+  return parseNetscapeCookieHeader(cookiePath);
 }
 
 export function logoutBili(dataDir: string): void {

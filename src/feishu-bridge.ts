@@ -3,6 +3,49 @@ import path from 'node:path';
 import type * as larkTypes from '@larksuiteoapi/node-sdk';
 import type { StoreManager } from './store.ts';
 import { evaluateAttention } from './analytics.ts';
+import { buildAtomicTempPath } from './store/atomic-fs.ts';
+
+export interface FeishuBridgeRuntimeState {
+  started: boolean;
+  lastError: string | null;
+  dataDir: string | null;
+}
+
+const feishuRuntimeState: FeishuBridgeRuntimeState = {
+  started: false,
+  lastError: null,
+  dataDir: null,
+};
+
+export function getFeishuBridgeRuntimeState(): Readonly<FeishuBridgeRuntimeState> {
+  return { ...feishuRuntimeState };
+}
+
+export function setFeishuBridgeRuntimeState(patch: Partial<FeishuBridgeRuntimeState>): void {
+  if (typeof patch.started === 'boolean') feishuRuntimeState.started = patch.started;
+  if (patch.lastError !== undefined) feishuRuntimeState.lastError = patch.lastError;
+  if (patch.dataDir !== undefined) {
+    feishuRuntimeState.dataDir = patch.dataDir === null ? null : path.resolve(patch.dataDir);
+  }
+}
+
+export function resetFeishuBridgeRuntimeState(): void {
+  feishuRuntimeState.started = false;
+  feishuRuntimeState.lastError = null;
+  feishuRuntimeState.dataDir = null;
+}
+
+export function stopFeishuBridge(wsClient: larkTypes.WSClient | null | undefined): void {
+  feishuRuntimeState.started = false;
+  if (!wsClient) return;
+  try {
+    wsClient.close({ force: true });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    feishuRuntimeState.lastError = message;
+    process.stderr.write(`[enkyklios:feishu] 关闭 WebSocket 连接失败: ${message}\n`);
+  }
+}
 
 export interface FeishuConfig {
   appId: string;
@@ -83,12 +126,13 @@ async function sendTextReply(
   }
 }
 
-async function downloadImageResource(
+export async function downloadImageResource(
   client: larkTypes.Client,
   dataDir: string,
   messageId: string,
   imageKey: string
 ): Promise<string | null> {
+  let tmpPath: string | null = null;
   try {
     const res = await client.im.messageResource.get({
       path: {
@@ -101,15 +145,27 @@ async function downloadImageResource(
     fs.mkdirSync(imgDir, { recursive: true });
     const safeTs = new Date().toISOString().replace(/[:.]/g, '-');
     const outPath = path.join(imgDir, `${safeTs}-${messageId.slice(-8)}.jpg`);
-    await res.writeFile(outPath);
+    tmpPath = buildAtomicTempPath(outPath);
+    await res.writeFile(tmpPath);
+    fs.renameSync(tmpPath, outPath);
+    tmpPath = null;
     return outPath;
   } catch (err) {
+    if (tmpPath) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore secondary cleanup error
+      }
+    }
     process.stderr.write(`[enkyklios:feishu] 下载图片失败: ${String(err)}\n`);
     return null;
   }
 }
 
-function handleQuickCommand(store: StoreManager, text: string): string | null {
+export function handleQuickCommand(store: StoreManager, text: string): string | null {
   const trimmed = text.trim();
 
   // 1) 状态查询
@@ -180,139 +236,182 @@ export async function startFeishuBridge(
   dataDir: string,
   config: FeishuConfig
 ): Promise<larkTypes.WSClient> {
-  const lark = await import('@larksuiteoapi/node-sdk');
-  const stderrLogger = {
-    error: (...args: unknown[]) => {
-      process.stderr.write(`[enkyklios:feishu:error] ${args.map(String).join(' ')}\n`);
-    },
-    warn: (...args: unknown[]) => {
-      process.stderr.write(`[enkyklios:feishu:warn] ${args.map(String).join(' ')}\n`);
-    },
-    info: (...args: unknown[]) => {
-      process.stderr.write(`[enkyklios:feishu:info] ${args.map(String).join(' ')}\n`);
-    },
-    debug: (...args: unknown[]) => {
-      process.stderr.write(`[enkyklios:feishu:debug] ${args.map(String).join(' ')}\n`);
-    },
-    trace: (...args: unknown[]) => {
-      process.stderr.write(`[enkyklios:feishu:trace] ${args.map(String).join(' ')}\n`);
-    },
-  };
+  feishuRuntimeState.dataDir = path.resolve(dataDir);
+  feishuRuntimeState.started = false;
+  feishuRuntimeState.lastError = null;
 
-  const client = new lark.Client({
-    appId: config.appId,
-    appSecret: config.appSecret,
-    loggerLevel: lark.LoggerLevel.error,
-    logger: stderrLogger,
-  });
+  try {
+    const lark = await import('@larksuiteoapi/node-sdk');
+    const stderrLogger = {
+      error: (...args: unknown[]) => {
+        process.stderr.write(`[enkyklios:feishu:error] ${args.map(String).join(' ')}\n`);
+      },
+      warn: (...args: unknown[]) => {
+        process.stderr.write(`[enkyklios:feishu:warn] ${args.map(String).join(' ')}\n`);
+      },
+      info: (...args: unknown[]) => {
+        process.stderr.write(`[enkyklios:feishu:info] ${args.map(String).join(' ')}\n`);
+      },
+      debug: (...args: unknown[]) => {
+        process.stderr.write(`[enkyklios:feishu:debug] ${args.map(String).join(' ')}\n`);
+      },
+      trace: (...args: unknown[]) => {
+        process.stderr.write(`[enkyklios:feishu:trace] ${args.map(String).join(' ')}\n`);
+      },
+    };
 
-  const seenIds = new Set<string>();
-  const allowSet =
-    config.allowedOpenIds && config.allowedOpenIds.length > 0
-      ? new Set(config.allowedOpenIds)
-      : null;
-
-  const eventDispatcher = new lark.EventDispatcher({}).register({
-    'im.message.receive_v1': async (data: {
-      sender?: { sender_id?: { open_id?: string } };
-      message?: {
-        message_id?: string;
-        chat_id?: string;
-        message_type?: string;
-        content?: string;
-      };
-    }) => {
-      const msg = data.message;
-      const openId = data.sender?.sender_id?.open_id;
-      if (!msg?.message_id || !msg.chat_id) return;
-      if (seenIds.has(msg.message_id)) return;
-      seenIds.add(msg.message_id);
-      if (seenIds.size > 500) {
-        const first = seenIds.values().next().value;
-        if (first) seenIds.delete(first);
-      }
-
-      if (allowSet && (!openId || !allowSet.has(openId))) {
-        return;
-      }
-
-      const state = store.load();
-      const now = new Date().toISOString();
-
-      if (msg.message_type === 'text' && msg.content) {
-        let text = '';
-        try {
-          text = String((JSON.parse(msg.content) as { text?: string }).text ?? '').trim();
-        } catch {
-          text = '';
+    let wsStartError: string | null = null;
+    const wsLogger = {
+      ...stderrLogger,
+      error: (...args: unknown[]) => {
+        const msg = args.map(String).join(' ');
+        if (!wsStartError) {
+          wsStartError = msg;
         }
-        if (!text) return;
+        stderrLogger.error(...args);
+      },
+    };
 
-        const quickReply = handleQuickCommand(store, text);
-        if (quickReply) {
-          await sendTextReply(client, msg.chat_id, quickReply);
+    const client = new lark.Client({
+      appId: config.appId,
+      appSecret: config.appSecret,
+      loggerLevel: lark.LoggerLevel.error,
+      logger: stderrLogger,
+    });
+
+    const seenIds = new Set<string>();
+    const allowSet =
+      config.allowedOpenIds && config.allowedOpenIds.length > 0
+        ? new Set(config.allowedOpenIds)
+        : null;
+
+    const eventDispatcher = new lark.EventDispatcher({}).register({
+      'im.message.receive_v1': async (data: {
+        sender?: { sender_id?: { open_id?: string } };
+        message?: {
+          message_id?: string;
+          chat_id?: string;
+          message_type?: string;
+          content?: string;
+        };
+      }) => {
+        const msg = data.message;
+        const openId = data.sender?.sender_id?.open_id;
+        if (!msg?.message_id || !msg.chat_id) return;
+        if (seenIds.has(msg.message_id)) return;
+        seenIds.add(msg.message_id);
+        if (seenIds.size > 500) {
+          const first = seenIds.values().next().value;
+          if (first) seenIds.delete(first);
+        }
+
+        if (allowSet && (!openId || !allowSet.has(openId))) {
           return;
         }
 
-        appendInboxItem(dataDir, {
-          id: msg.message_id,
-          source: 'feishu',
-          kind: 'text',
-          createdAt: now,
-          senderOpenId: openId,
-          chatId: msg.chat_id,
-          text,
-          domainId: state.activeDomainId ?? undefined,
-        });
-        await sendTextReply(
-          client,
-          msg.chat_id,
-          '已存入 Enkyklios 收件箱 ✅\n快捷指令：状态 / 注意力 1-10 / 断点 卡点 / 下一步'
-        );
-        return;
-      }
+        const state = store.load();
+        const now = new Date().toISOString();
 
-      if (msg.message_type === 'image' && msg.content) {
-        let imageKey = '';
-        try {
-          imageKey = String((JSON.parse(msg.content) as { image_key?: string }).image_key ?? '');
-        } catch {
-          imageKey = '';
+        if (msg.message_type === 'text' && msg.content) {
+          let text = '';
+          try {
+            text = String((JSON.parse(msg.content) as { text?: string }).text ?? '').trim();
+          } catch {
+            text = '';
+          }
+          if (!text) return;
+
+          const quickReply = handleQuickCommand(store, text);
+          if (quickReply) {
+            await sendTextReply(client, msg.chat_id, quickReply);
+            return;
+          }
+
+          appendInboxItem(dataDir, {
+            id: msg.message_id,
+            source: 'feishu',
+            kind: 'text',
+            createdAt: now,
+            senderOpenId: openId,
+            chatId: msg.chat_id,
+            text,
+            domainId: state.activeDomainId ?? undefined,
+          });
+          await sendTextReply(
+            client,
+            msg.chat_id,
+            '已存入 Enkyklios 收件箱 ✅\n快捷指令：状态 / 注意力 1-10 / 断点 卡点 / 下一步'
+          );
+          return;
         }
-        if (!imageKey) return;
 
-        const filePath = await downloadImageResource(client, dataDir, msg.message_id, imageKey);
-        appendInboxItem(dataDir, {
-          id: msg.message_id,
-          source: 'feishu',
-          kind: 'image',
-          createdAt: now,
-          senderOpenId: openId,
-          chatId: msg.chat_id,
-          ...(filePath ? { filePath } : {}),
-          domainId: state.activeDomainId ?? undefined,
-        });
-        await sendTextReply(
-          client,
-          msg.chat_id,
-          filePath
-            ? `📸 照片已保存到电脑收件箱！\n回到 Antigravity 打开 Enkyklios 随堂白板即可查看/一键让 AI 讲这题。\n（路径：${path.basename(filePath)}）`
-            : '收到图片，但下载失败，请检查飞书应用是否开启 im:resource / 图片读取权限。'
-        );
-      }
-    },
-  });
+        if (msg.message_type === 'image' && msg.content) {
+          let imageKey = '';
+          try {
+            imageKey = String((JSON.parse(msg.content) as { image_key?: string }).image_key ?? '');
+          } catch {
+            imageKey = '';
+          }
+          if (!imageKey) return;
 
-  const wsClient = new lark.WSClient({
-    appId: config.appId,
-    appSecret: config.appSecret,
-    loggerLevel: lark.LoggerLevel.error,
-    logger: stderrLogger,
-  });
+          const filePath = await downloadImageResource(client, dataDir, msg.message_id, imageKey);
+          appendInboxItem(dataDir, {
+            id: msg.message_id,
+            source: 'feishu',
+            kind: 'image',
+            createdAt: now,
+            senderOpenId: openId,
+            chatId: msg.chat_id,
+            ...(filePath ? { filePath } : {}),
+            domainId: state.activeDomainId ?? undefined,
+          });
+          await sendTextReply(
+            client,
+            msg.chat_id,
+            filePath
+              ? `📸 照片已保存到电脑收件箱！\n回到 Antigravity 打开 Enkyklios 随堂白板即可查看/一键让 AI 讲这题。\n（路径：${path.basename(filePath)}）`
+              : '收到图片，但下载失败，请检查飞书应用是否开启 im:resource / 图片读取权限。'
+          );
+        }
+      },
+    });
 
-  wsClient.start({ eventDispatcher });
-  process.stderr.write('[enkyklios:feishu] WebSocket 长连接已启动\n');
-  return wsClient;
+    const wsClient = new lark.WSClient({
+      appId: config.appId,
+      appSecret: config.appSecret,
+      loggerLevel: lark.LoggerLevel.error,
+      logger: wsLogger,
+      onReady: () => {
+        feishuRuntimeState.started = true;
+        feishuRuntimeState.lastError = null;
+      },
+      onReconnected: () => {
+        feishuRuntimeState.started = true;
+        feishuRuntimeState.lastError = null;
+      },
+      onError: (err: Error) => {
+        const message = err instanceof Error ? err.message : String(err);
+        feishuRuntimeState.started = false;
+        feishuRuntimeState.lastError = message;
+        process.stderr.write(`[enkyklios:feishu] WebSocket 连接异常: ${message}\n`);
+      },
+    });
+
+    await wsClient.start({ eventDispatcher });
+    if (wsStartError) {
+      feishuRuntimeState.started = false;
+      feishuRuntimeState.lastError = wsStartError;
+    } else {
+      feishuRuntimeState.started = true;
+      feishuRuntimeState.lastError = null;
+      process.stderr.write('[enkyklios:feishu] WebSocket 长连接已启动\n');
+    }
+    return wsClient;
+  } catch (err) {
+    feishuRuntimeState.started = false;
+    feishuRuntimeState.lastError = err instanceof Error ? err.message : String(err);
+    throw err;
+  }
 }
 
 export async function maybeStartFeishuBridge(
@@ -320,6 +419,10 @@ export async function maybeStartFeishuBridge(
   dataDir: string
 ): Promise<larkTypes.WSClient | null> {
   const config = loadFeishuConfig(dataDir);
-  if (!config) return null;
+  if (!config) {
+    feishuRuntimeState.started = false;
+    feishuRuntimeState.dataDir = path.resolve(dataDir);
+    return null;
+  }
   return startFeishuBridge(store, dataDir, config);
 }

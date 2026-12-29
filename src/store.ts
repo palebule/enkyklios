@@ -10,26 +10,28 @@ import type {
   BoardNoteKind,
   BoardProblem,
   BoardStatus,
+  BoardVideoRef,
   BoardVisual,
   DifficultyKind,
   ErrorReason,
-  FeishuStatus,
   FirstPrinciple,
-  InboxPreviewItem,
   LearnerProfile,
   LearningDomain,
   MistakeRecord,
   NodeStatus,
+  NodeTier,
   PracticeDrill,
+  ProblemMapItem,
+  ProblemStatus,
   ProfileProposal,
   QuizQuestion,
   ResearchCue,
   ResumeSnapshot,
   RoadmapNode,
+  StageKind,
   StudySession,
   TeachingBoard,
   TeachingBoardSnapshot,
-  TimeCapsule,
   TrickCard,
   TrickKind,
   TrickStatus,
@@ -37,311 +39,73 @@ import type {
 import { createDemoSeedStore, createEmptyStore } from './seed.ts';
 import {
   applyProfileFieldUpdate,
-  buildMarkdownReport,
   computeDomainStats,
   computeGlobalStats,
-  computeNextReview,
   evaluateAttention,
   getLatestAttention,
   isNodeDueForReview,
 } from './analytics.ts';
+import { withFileLock, writeTextFileAtomic } from './store/atomic-fs.ts';
+import {
+  type BoardUpdateInput,
+  computeBookkeepingHint,
+  ensureMainlineNodeFromBoard,
+  parseBoardUpdateInput,
+  syncActiveProblemToProblemMap,
+} from './store/bookkeeping.ts';
+import {
+  type SnoozeTargetInput,
+  computeWarmupSuggestions,
+  onSolvedOrMastered,
+  onWrongOrNeedsReview,
+  snoozeDomainWarmupItems,
+} from './store/warmup.ts';
 import { prefetchBiliForNode, readBiliCache } from './bili-ingest.ts';
+import {
+  findFuzzyNodeByTitle,
+  formatTrickNoteContent,
+  genId,
+  isValidStore,
+  normalizeConceptMap,
+  normalizeMcqChoice,
+  normalizeNodeTier,
+  normalizeTrickKind,
+  normalizeVideoRef,
+  sortTricksByPriority,
+  todayKey,
+  trickDedupKey,
+} from './store/helpers.ts';
+import {
+  PROBLEM_STATUSES,
+  computePracticeCue,
+  computeProblemCoverage,
+  normalizeProblemSource,
+  normalizeProblemStatus,
+  problemDedupKey,
+  problemSourceLabel,
+} from './store/problem-map.ts';
+import {
+  BOARD_STALE_MS,
+  MAX_BOARD_NOTES,
+  MAX_BOARD_VISUALS,
+  WATCH_IMAGE_EXTS,
+  archiveBoardIntoHistory,
+  buildTimeCapsules,
+  isBoardNonEmpty,
+  loadFeishuStatus,
+  readImageAsDataUrl,
+  resolveLegacyInboxPath,
+  stripBoardDataUrls,
+} from './store/board.ts';
+import { buildMarkdownReport } from './store/report.ts';
 
-function genId(prefix: string): string {
-  return `${prefix}-${crypto.randomBytes(4).toString('hex')}`;
-}
-
-function todayKey(now = new Date()): string {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const d = String(now.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function isValidStore(value: unknown): value is AppStore {
-  if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
-  return (
-    v.schemaVersion === 1 &&
-    Array.isArray(v.domains) &&
-    Array.isArray(v.attentionSamples) &&
-    typeof v.profile === 'object' &&
-    v.profile !== null
-  );
-}
-
-function normalizeMcqChoice(raw: string): string {
-  const trimmed = raw.trim();
-  const match = trimmed.match(/^([A-Za-z])[\.\、\)\s:：]?/);
-  if (match) return match[1].toUpperCase();
-  return trimmed.toUpperCase();
-}
-
-const MAX_BOARD_NOTES = 6;
-const MAX_BOARD_VISUALS = 12;
-const MAX_BOARD_HISTORY = 30;
-const BOARD_STALE_MS = 30 * 60 * 1000;
-const TRICK_KINDS = new Set<TrickKind>(['mnemonic', 'analogy', 'shortcut', 'pitfall']);
-
-function normalizeTrickKind(kind?: unknown): TrickKind {
-  return typeof kind === 'string' && TRICK_KINDS.has(kind as TrickKind)
-    ? (kind as TrickKind)
-    : 'mnemonic';
-}
-
-function trickDedupKey(title: string, oneLiner: string): string {
-  return `${title.trim().toLowerCase()}\u0000${oneLiner.trim().toLowerCase()}`;
-}
-
-function formatTrickNoteContent(trick: TrickCard): string {
-  const parts = [trick.oneLiner.trim()];
-  if (trick.boundary?.trim()) {
-    parts.push(`边界：${trick.boundary.trim()}`);
-  }
-  if (trick.source?.trim()) {
-    parts.push(`来源：${trick.source.trim()}`);
-  }
-  return parts.join('\n');
-}
-
-function sortTricksByPriority(tricks: TrickCard[]): TrickCard[] {
-  return [...tricks].sort((a, b) => {
-    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
-    if (pinDiff !== 0) return pinDiff;
-    const savedDiff = (b.status !== 'draft' ? 1 : 0) - (a.status !== 'draft' ? 1 : 0);
-    if (savedDiff !== 0) return savedDiff;
-    return (b.updatedAt || '').localeCompare(a.updatedAt || '');
-  });
-}
-const WATCH_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
-const MIME_BY_EXT: Record<string, string> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.gif': 'image/gif',
-};
-
-function readImageAsDataUrl(filePath?: string): string | undefined {
-  if (!filePath || typeof filePath !== 'string') return undefined;
-  try {
-    const ext = path.extname(filePath).toLowerCase();
-    const mime = MIME_BY_EXT[ext];
-    if (!mime) return undefined;
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_INLINE_IMAGE_BYTES) return undefined;
-    const buf = fs.readFileSync(filePath);
-    return `data:${mime};base64,${buf.toString('base64')}`;
-  } catch {
-    return undefined;
-  }
-}
-
-const LEGACY_DATA_SEGMENTS = ['/plugin_data/learn-compass/', '/plugin_data/paideia/'];
-
-function resolveLegacyInboxPath(dataDir: string, rawPath?: string): string | undefined {
-  if (!rawPath || typeof rawPath !== 'string') return undefined;
-  if (fs.existsSync(rawPath)) return rawPath;
-  for (const legacy of LEGACY_DATA_SEGMENTS) {
-    if (rawPath.includes(legacy)) {
-      const tailPath = rawPath.split(legacy)[1];
-      if (!tailPath) continue;
-      const candidate = path.join(dataDir, tailPath);
-      if (fs.existsSync(candidate)) {
-        return candidate;
-      }
-    }
-  }
-  return rawPath;
-}
-
-function loadFeishuStatus(dataDir: string): FeishuStatus {
-  const configPath = path.join(dataDir, 'feishu.json');
-  let configured = false;
-  let enabled = false;
-
-  const envId = process.env.FEISHU_APP_ID?.trim();
-  const envSecret = process.env.FEISHU_APP_SECRET?.trim();
-  if (envId && envSecret) {
-    configured = true;
-    enabled = true;
-  } else if (fs.existsSync(configPath)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
-        appId?: string;
-        appSecret?: string;
-        enabled?: boolean;
-      };
-      configured = Boolean(raw.appId && raw.appSecret);
-      enabled = configured && raw.enabled !== false;
-    } catch {
-      configured = false;
-      enabled = false;
-    }
-  }
-
-  const jsonlPath = path.join(dataDir, 'inbox', 'items.jsonl');
-  if (!fs.existsSync(jsonlPath)) {
-    return { configured, enabled, itemCount: 0, recentItems: [] };
-  }
-
-  try {
-    const lines = fs
-      .readFileSync(jsonlPath, 'utf8')
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const tail = lines.slice(-4).reverse();
-    const recentItems: InboxPreviewItem[] = [];
-    for (const line of tail) {
-      try {
-        const parsed = JSON.parse(line) as {
-          id?: string;
-          createdAt?: string;
-          kind?: string;
-          text?: string;
-          filePath?: string;
-        };
-        const isImage = parsed.kind === 'image' && Boolean(parsed.filePath);
-        const resolvedPath = isImage ? resolveLegacyInboxPath(dataDir, parsed.filePath) : parsed.filePath;
-        const imageDataUrl = isImage ? readImageAsDataUrl(resolvedPath) : undefined;
-        recentItems.push({
-          id: parsed.id ?? genId('inbox'),
-          receivedAt: parsed.createdAt ?? new Date().toISOString(),
-          type: isImage ? 'image' : 'text',
-          ...(parsed.text ? { text: parsed.text } : {}),
-          ...(resolvedPath ? { imagePath: resolvedPath } : {}),
-          ...(imageDataUrl ? { imageDataUrl } : {}),
-        });
-      } catch {
-        // skip malformed line
-      }
-    }
-    return { configured, enabled, itemCount: lines.length, recentItems };
-  } catch {
-    return { configured, enabled, itemCount: 0, recentItems: [] };
-  }
-}
-
-export function buildTimeCapsules(
-  domain: LearningDomain | null,
-  latestScore: number | null
-): TimeCapsule[] {
-  if (!domain) {
-    return [
-      { duration: '5m', label: '5 分钟破冰', task: '告诉 AI 你想学什么，完成 30 秒建档' },
-      { duration: '20m', label: '20 分钟起步', task: '拆解核心第一性原理 + 跑通第 1 个直觉节点' },
-      { duration: '45m+', label: '45 分钟深学', task: '建立完整路线图 + 完成 2 个概念节点与即时测验' },
-    ];
-  }
-  const activeNode =
-    domain.nodes.find((n) => n.status === 'learning') ??
-    domain.nodes.find((n) => n.status === 'needs-review') ??
-    domain.nodes.find((n) => n.status === 'todo') ??
-    domain.nodes[0];
-  const mistake = domain.mistakes.find((m) => !m.resolved);
-  const lowEnergy = latestScore !== null && latestScore <= 4;
-
-  const savedTricks = sortTricksByPriority(
-    (Array.isArray(domain.tricks) ? domain.tricks : []).filter((t) => t.status !== 'draft')
-  );
-  const topTricks = savedTricks.slice(0, 3);
-  const trickTask =
-    topTricks.length > 0
-      ? `5 分钟快刷 ${topTricks.length} 张口诀卡：${topTricks.map((t) => `「${t.title}」`).join('、')}`
-      : null;
-
-  return [
-    {
-      duration: '5m',
-      label: '5 分钟微胶囊',
-      task:
-        trickTask ??
-        (mistake
-          ? `回顾 1 条错题：${mistake.questionSnapshot.slice(0, 28)}`
-          : activeNode
-            ? `用 3 句话费曼复述「${activeNode.title}」`
-            : '浏览破壁卡里 1 条术语人话'),
-      nodeId: topTricks[0]?.nodeId ?? mistake?.nodeId ?? activeNode?.id,
-    },
-    {
-      duration: '20m',
-      label: '20 分钟专注块',
-      task: lowEnergy
-        ? `低负荷温习「${activeNode?.title ?? domain.name}」并记录断点`
-        : activeNode
-          ? `推进「${activeNode.title}」核心步骤 + 1 道即时自检`
-          : `完成 ${domain.name} 1 个薄弱节点`,
-      nodeId: activeNode?.id,
-    },
-    {
-      duration: '45m+',
-      label: '45 分钟深度块',
-      task: lowEnergy
-        ? '建议拆成 2 个 15 分钟块，中间离线休息 5 分钟'
-        : activeNode
-          ? `打穿「${activeNode.title}」并做变式迁移 + 复盘落库`
-          : `系统推进 ${domain.name} 2 个连续节点 + 测验验收`,
-      nodeId: activeNode?.id,
-    },
-  ];
-}
-
-function stripBoardDataUrls(board?: TeachingBoard): TeachingBoard | undefined {
-  if (!board) return undefined;
-  return {
-    ...board,
-    visuals: board.visuals.map(({ imageDataUrl: _ignored, ...rest }) => rest),
-  };
-}
-
-function isBoardNonEmpty(board?: TeachingBoard): boolean {
-  if (!board) return false;
-  return Boolean(
-    (board.notes?.length ?? 0) > 0 ||
-      Boolean(board.activeProblem) ||
-      (board.visuals?.length ?? 0) > 0
-  );
-}
-
-function deriveBoardSnapshotTitle(board: TeachingBoard): string {
-  const goal = board.mainlineGoal?.trim();
-  if (goal) return goal;
-  const noteTitle = board.notes?.[0]?.title?.trim();
-  if (noteTitle) return noteTitle;
-  const problemTitle = board.activeProblem?.title?.trim();
-  if (problemTitle) return problemTitle;
-  const firstContent = board.notes?.[0]?.content?.replace(/\s+/g, ' ').trim();
-  if (firstContent) return firstContent.slice(0, 28);
-  return '随堂板书';
-}
-
-function archiveBoardIntoHistory(
-  domain: LearningDomain,
-  nowIso: string,
-  titleOverride?: string
-): TeachingBoardSnapshot | null {
-  const board = domain.teachingBoard;
-  if (!board || !isBoardNonEmpty(board)) return null;
-  const snapshot: TeachingBoardSnapshot = {
-    id: genId('bhist'),
-    title: titleOverride?.trim() || deriveBoardSnapshotTitle(board),
-    savedAt: nowIso,
-    ...(board.mainlineGoal ? { mainlineGoal: board.mainlineGoal } : {}),
-    notes: Array.isArray(board.notes) ? structuredClone(board.notes) : [],
-    ...(board.activeProblem ? { activeProblem: structuredClone(board.activeProblem) } : {}),
-    visuals: (board.visuals ?? []).map(({ imageDataUrl: _ignored, ...rest }) => ({ ...rest })),
-  };
-  const prev = Array.isArray(domain.boardHistory) ? domain.boardHistory : [];
-  domain.boardHistory = [snapshot, ...prev].slice(0, MAX_BOARD_HISTORY);
-  return snapshot;
-}
+export { buildTimeCapsules } from './store/board.ts';
 
 export class StoreManager {
   public readonly dataDir: string;
   public readonly storePath: string;
   public readonly backupPath: string;
+  public readonly lockPath: string;
   private readonly seedIfEmpty: boolean;
   private cache: AppStore | null = null;
   private cachedMtimeMs = -1;
@@ -350,6 +114,7 @@ export class StoreManager {
     this.dataDir = dataDir;
     this.storePath = path.join(dataDir, 'store.json');
     this.backupPath = path.join(dataDir, 'store.json.bak');
+    this.lockPath = path.join(dataDir, '.store.lock');
     this.seedIfEmpty = options?.seedIfEmpty ?? false;
     fs.mkdirSync(dataDir, { recursive: true });
   }
@@ -386,23 +151,33 @@ export class StoreManager {
         this.cachedMtimeMs = statMtime;
         return structuredClone(primary);
       }
-      // Primary file corrupted -> fallback to .bak
-      const backup = this.tryReadFile(this.backupPath);
-      if (backup) {
-        this.writeAtomicFile(backup, false);
-        return structuredClone(backup);
-      }
-    } else if (fs.existsSync(this.backupPath)) {
-      const backup = this.tryReadFile(this.backupPath);
-      if (backup) {
-        this.writeAtomicFile(backup, false);
-        return structuredClone(backup);
-      }
     }
 
-    const initial = this.seedIfEmpty ? createDemoSeedStore() : createEmptyStore();
-    this.save(initial);
-    return structuredClone(initial);
+    return withFileLock(this.lockPath, () => {
+      let lockedMtime = -1;
+      try {
+        lockedMtime = fs.statSync(this.storePath).mtimeMs;
+      } catch {
+        lockedMtime = -1;
+      }
+      const recoveredPrimary = this.tryReadFile(this.storePath);
+      if (recoveredPrimary) {
+        this.cache = recoveredPrimary;
+        this.cachedMtimeMs = lockedMtime;
+        return structuredClone(recoveredPrimary);
+      }
+
+      // Primary file missing or corrupted -> fallback to .bak
+      const backup = this.tryReadFile(this.backupPath);
+      if (backup) {
+        this.writeAtomicFile(backup, false);
+        return structuredClone(backup);
+      }
+
+      const initial = this.seedIfEmpty ? createDemoSeedStore() : createEmptyStore();
+      this.writeAtomicFile(initial, true);
+      return structuredClone(initial);
+    });
   }
 
   private writeAtomicFile(store: AppStore, updateBackup: boolean): void {
@@ -411,16 +186,12 @@ export class StoreManager {
     if (updateBackup && fs.existsSync(this.storePath)) {
       const existing = this.tryReadFile(this.storePath);
       if (existing) {
-        const bakTmp = `${this.backupPath}.tmp.${process.pid}.${Date.now()}`;
-        fs.writeFileSync(bakTmp, JSON.stringify(existing, null, 2), 'utf8');
-        fs.renameSync(bakTmp, this.backupPath);
+        writeTextFileAtomic(this.backupPath, JSON.stringify(existing, null, 2));
       }
     }
 
-    const tmpPath = `${this.storePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 6)}`;
     const payload = JSON.stringify(store, null, 2);
-    fs.writeFileSync(tmpPath, payload, 'utf8');
-    fs.renameSync(tmpPath, this.storePath);
+    writeTextFileAtomic(this.storePath, payload);
 
     const st = fs.statSync(this.storePath);
     this.cache = structuredClone(store);
@@ -428,21 +199,30 @@ export class StoreManager {
   }
 
   public save(store: AppStore): void {
-    this.writeAtomicFile(store, true);
+    withFileLock(this.lockPath, () => {
+      this.writeAtomicFile(store, true);
+    });
   }
 
   public mutate<T>(fn: (store: AppStore) => T): T {
-    const store = this.load();
-    const result = fn(store);
-    this.save(store);
-    return result;
+    return withFileLock(this.lockPath, () => {
+      this.cachedMtimeMs = -1;
+      const store = this.load();
+      const result = fn(store);
+      this.writeAtomicFile(store, true);
+      return result;
+    });
   }
 
-  public getFullState(now = new Date()) {
+  public getFullState(now = new Date(), options?: { historySnapshotId?: string | null }) {
     const store = this.load();
     const globalStats = computeGlobalStats(store, now);
     const activeDomain =
       store.domains.find((d) => d.id === store.activeDomainId) ?? store.domains[0] ?? null;
+    const targetHistorySnapshotId =
+      typeof options?.historySnapshotId === 'string' && options.historySnapshotId.trim().length > 0
+        ? options.historySnapshotId.trim()
+        : null;
     const domainStats = activeDomain
       ? computeDomainStats(activeDomain, globalStats.latestAttention?.score ?? null, now)
       : null;
@@ -480,7 +260,9 @@ export class StoreManager {
               boardHistory: d.boardHistory.map((snap) => ({
                 ...snap,
                 visuals:
-                  d.id === activeDomain?.id
+                  d.id === activeDomain?.id &&
+                  targetHistorySnapshotId !== null &&
+                  snap.id === targetHistorySnapshotId
                     ? snap.visuals.map((v) => ({
                         ...v,
                         imageDataUrl: readImageAsDataUrl(v.imagePath),
@@ -494,6 +276,19 @@ export class StoreManager {
 
     const feishuStatus = loadFeishuStatus(this.dataDir);
     const timeCapsules = buildTimeCapsules(activeDomain, globalStats.latestAttention?.score ?? null);
+    const activeNode = activeDomain
+      ? activeDomain.nodes.find((n) => n.status === 'learning') ??
+        activeDomain.nodes.find((n) => n.status === 'needs-review') ??
+        activeDomain.nodes.find((n) => n.status === 'todo') ??
+        activeDomain.nodes[0] ??
+        null
+      : null;
+    const warmupSuggestions = computeWarmupSuggestions(
+      activeDomain,
+      activeNode,
+      now.toISOString()
+    );
+    const bookkeepingHint = computeBookkeepingHint(activeDomain);
 
     return {
       store: uiStore,
@@ -502,6 +297,8 @@ export class StoreManager {
       domainStats,
       feishuStatus,
       timeCapsules,
+      ...(warmupSuggestions.length > 0 ? { warmupSuggestions } : {}),
+      ...(bookkeepingHint ? { bookkeepingHint } : {}),
     };
   }
 
@@ -621,6 +418,7 @@ export class StoreManager {
       };
     });
 
+    const sprintMode = Boolean(store.profile.sprintMode);
     const context: Record<string, unknown> = {
       profile: {
         onboarded: store.profile.onboarded,
@@ -631,6 +429,7 @@ export class StoreManager {
         activeTemplate: store.profile.activeTemplate,
         knowledgeTypeWeights: store.profile.knowledgeTypeWeights,
         focusProfile: store.profile.focusProfile,
+        sprintMode,
         pendingProposals: store.profile.profileProposals.filter((p) => p.status === 'pending'),
       },
       latestAttention: globalStats.latestAttention,
@@ -638,6 +437,13 @@ export class StoreManager {
       streakDays: globalStats.streakDays,
       resumeSnapshot: store.resumeSnapshot ?? null,
       timeMode: store.profile.focusProfile.timeMode ?? 'flexible',
+      sprintMode,
+      ...(sprintMode
+        ? {
+            sprintModeHint:
+              '极速专注模式已开启：每轮回复严格控制在 2–3 句以内，禁止输出长篇讲义，只抛 1 个小步启发问题，把等待空窗压到最短。',
+          }
+        : {}),
       timeCapsules: buildTimeCapsules(targetDomain, globalStats.latestAttention?.score ?? null),
       boardStatus: this.computeBoardStatus(targetDomain, now),
       domains: domainSummaries,
@@ -715,6 +521,29 @@ export class StoreManager {
         });
       }
 
+      const problemCoverage = computeProblemCoverage(targetDomain, activeNode?.id);
+      const practiceCue = computePracticeCue(targetDomain, activeNode, problemCoverage);
+      const warmupSuggestions = computeWarmupSuggestions(
+        targetDomain,
+        activeNode,
+        now.toISOString()
+      );
+      if (warmupSuggestions.length > 0) {
+        context.warmupSuggestions = warmupSuggestions;
+        context.warmupHint =
+          '无债感顺手热身：仅在开场自然轻提 1 句邀请（最多 1–2 题，绝不提逾期/欠账总数）；用户不想做则尊重跳过。';
+      }
+      const bookkeepingHint = computeBookkeepingHint(targetDomain);
+      if (bookkeepingHint) {
+        context.bookkeepingHint = bookkeepingHint;
+      }
+      const conceptNameById = new Map(
+        (targetDomain.conceptMap?.coreConcepts ?? []).map((c) => [c.id, c.name])
+      );
+      const parentConcept = activeNode?.parentConceptId
+        ? (conceptNameById.get(activeNode.parentConceptId) ?? null)
+        : null;
+
       const activeObj: Record<string, unknown> = {
         id: targetDomain.id,
         name: targetDomain.name,
@@ -723,7 +552,17 @@ export class StoreManager {
         archetype: targetDomain.archetype,
         secondaryArchetypes: targetDomain.secondaryArchetypes ?? [],
         strategyOverride: targetDomain.strategyOverride ?? null,
+        conceptMap: targetDomain.conceptMap
+          ? {
+              oneLiner: targetDomain.conceptMap.oneLiner,
+              coreConcepts: targetDomain.conceptMap.coreConcepts,
+              updatedAt: targetDomain.conceptMap.updatedAt,
+            }
+          : null,
+        parentConcept,
         researchCue,
+        problemCoverage,
+        practiceCue,
         biliDigest: biliDigest ?? null,
         activeNodeTricks,
         pinnedTricks,
@@ -782,6 +621,11 @@ export class StoreManager {
             dueForReview: isNodeDueForReview(n, now),
             dependsOn: n.dependsOn,
             notes: n.notes,
+            ...(n.tier ? { tier: n.tier } : {}),
+            ...(n.parentConceptId ? { parentConceptId: n.parentConceptId } : {}),
+            ...(n.parentConceptId && conceptNameById.has(n.parentConceptId)
+              ? { parentConcept: conceptNameById.get(n.parentConceptId) }
+              : {}),
           }));
       }
       if (options?.includeQuizMeta !== false) {
@@ -921,7 +765,9 @@ export class StoreManager {
           creative: Math.max(0, Math.min(100, Math.round(patch.knowledgeTypeWeights.creative))),
         };
       }
+      if (typeof patch.sprintMode === 'boolean') p.sprintMode = patch.sprintMode;
       if (patch.focusProfile) {
+        const nextTimeMode = patch.focusProfile.timeMode ?? p.focusProfile.timeMode;
         p.focusProfile = {
           focusBlockMinutes: Math.max(
             10,
@@ -939,6 +785,7 @@ export class StoreManager {
               Math.round(patch.focusProfile.checkInIntervalMinutes ?? p.focusProfile.checkInIntervalMinutes)
             )
           ),
+          ...(nextTimeMode ? { timeMode: nextTimeMode } : {}),
         };
       }
       return { profile: structuredClone(p) };
@@ -976,6 +823,7 @@ export class StoreManager {
   }) {
     return this.mutate((store) => {
       const now = new Date();
+      const nowIso = now.toISOString();
       const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
       if (!domain) throw new Error('找不到目标领域');
       const node = domain.nodes.find((n) => n.id === args.nodeId);
@@ -988,14 +836,37 @@ export class StoreManager {
           else if (node.masteryLevel >= 1) node.status = 'learning';
           else node.status = 'todo';
         }
-        const next = computeNextReview(node.reviewIntervalDays, node.ease, node.masteryLevel, now);
-        node.reviewIntervalDays = next.reviewIntervalDays;
-        node.ease = next.ease;
-        node.nextReviewAt = next.nextReviewAt;
       }
       if (args.status) node.status = args.status;
       if (typeof args.notes === 'string') node.notes = args.notes;
-      node.updatedAt = now.toISOString();
+
+      const isWrongOrNeedsReview =
+        args.status === 'needs-review' ||
+        (typeof args.masteryLevel === 'number' &&
+          !args.status &&
+          node.masteryLevel >= 1 &&
+          node.masteryLevel <= 2) ||
+        (typeof args.masteryLevel === 'number' &&
+          args.status === 'learning' &&
+          node.masteryLevel <= 2);
+      const isSolvedOrMastered =
+        args.status === 'mastered' ||
+        (typeof args.masteryLevel === 'number' &&
+          args.status !== 'needs-review' &&
+          node.masteryLevel >= 3);
+
+      if (isWrongOrNeedsReview) {
+        const rev = onWrongOrNeedsReview(nowIso);
+        node.reviewIntervalDays = rev.reviewIntervalDays;
+        node.nextReviewAt = rev.nextReviewAt;
+        node.lastReviewedAt = rev.lastReviewedAt;
+      } else if (isSolvedOrMastered) {
+        const rev = onSolvedOrMastered(node, nowIso);
+        node.reviewIntervalDays = rev.reviewIntervalDays;
+        node.nextReviewAt = rev.nextReviewAt;
+        node.lastReviewedAt = rev.lastReviewedAt;
+      }
+      node.updatedAt = nowIso;
 
       this.touchDailyHeartbeat(store, domain.id, node.id, `更新节点「${node.title}」→ ${node.masteryLevel}/5`, now);
       return { node: structuredClone(node) };
@@ -1056,10 +927,12 @@ export class StoreManager {
           node.masteryLevel = quality;
           node.status = quality >= 4 ? 'mastered' : quality <= 2 ? 'needs-review' : 'learning';
         }
-        const rev = computeNextReview(node.reviewIntervalDays, node.ease, quality, now);
+        const rev = isCorrect
+          ? onSolvedOrMastered(node, nowIso)
+          : onWrongOrNeedsReview(nowIso);
         node.reviewIntervalDays = rev.reviewIntervalDays;
-        node.ease = rev.ease;
         node.nextReviewAt = rev.nextReviewAt;
+        node.lastReviewedAt = rev.lastReviewedAt;
         node.updatedAt = nowIso;
       }
 
@@ -1139,14 +1012,18 @@ export class StoreManager {
 
       const node = domain.nodes.find((n) => n.id === drill.nodeId);
       if (node && args.completed) {
+        const nowIso = now.toISOString();
         const targetMastery = Math.max(node.masteryLevel, log.feltScore);
         node.masteryLevel = Math.min(5, targetMastery);
         node.status = node.masteryLevel >= 4 ? 'mastered' : 'learning';
-        const rev = computeNextReview(node.reviewIntervalDays, node.ease, log.feltScore, now);
+        const rev =
+          log.feltScore >= 3
+            ? onSolvedOrMastered(node, nowIso)
+            : onWrongOrNeedsReview(nowIso);
         node.reviewIntervalDays = rev.reviewIntervalDays;
-        node.ease = rev.ease;
         node.nextReviewAt = rev.nextReviewAt;
-        node.updatedAt = now.toISOString();
+        node.lastReviewedAt = rev.lastReviewedAt;
+        node.updatedAt = nowIso;
       }
 
       this.touchDailyHeartbeat(
@@ -1280,9 +1157,10 @@ export class StoreManager {
   }
 
   public saveLearningPlan(args: {
-    kind: 'domain' | 'decomposition' | 'quiz' | 'drill' | 'trick';
+    kind: 'domain' | 'decomposition' | 'quiz' | 'drill' | 'trick' | 'problem_map' | 'concept_map';
     domainId?: string;
-    payload: Record<string, unknown>;
+    items?: Array<Record<string, unknown>>;
+    payload?: Record<string, unknown>;
   }) {
     return this.mutate((store) => {
       const nowIso = new Date().toISOString();
@@ -1292,14 +1170,23 @@ export class StoreManager {
         const name = String(payload.name ?? '').trim();
         if (!name) throw new Error('kind=domain 需要 payload.name');
         const requestedId = typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : '';
+        const incomingConceptMap = normalizeConceptMap(payload.conceptMap, nowIso);
         const existing = store.domains.find((d) => (requestedId && d.id === requestedId) || d.name === name);
         if (existing) {
           if (typeof payload.goal === 'string') existing.goal = payload.goal;
           if (typeof payload.icon === 'string') existing.icon = payload.icon;
           if (typeof payload.archetype === 'string') existing.archetype = payload.archetype as LearningDomain['archetype'];
+          if (incomingConceptMap) existing.conceptMap = incomingConceptMap;
           existing.updatedAt = nowIso;
           store.activeDomainId = existing.id;
-          return { action: 'switched', domainId: existing.id, name: existing.name };
+          return {
+            action: 'switched',
+            domainId: existing.id,
+            name: existing.name,
+            ...(existing.conceptMap
+              ? { coreConceptsCount: existing.conceptMap.coreConcepts.length }
+              : {}),
+          };
         }
         const id = requestedId || `domain-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
         const created: LearningDomain = {
@@ -1322,6 +1209,7 @@ export class StoreManager {
             hiddenBridges: [],
           },
           firstPrinciples: [],
+          ...(incomingConceptMap ? { conceptMap: incomingConceptMap } : {}),
           nodes: [],
           drills: [],
           quizzes: [],
@@ -1330,13 +1218,42 @@ export class StoreManager {
         };
         store.domains.push(created);
         store.activeDomainId = id;
-        return { action: 'created', domainId: id, name: created.name };
+        return {
+          action: 'created',
+          domainId: id,
+          name: created.name,
+          ...(created.conceptMap
+            ? { coreConceptsCount: created.conceptMap.coreConcepts.length }
+            : {}),
+        };
       }
 
       const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
       if (!domain) throw new Error('找不到目标学习领域，请先使用 kind=domain 创建或指定有效的 domainId');
 
+      if (args.kind === 'concept_map') {
+        const rawMap =
+          payload.conceptMap && typeof payload.conceptMap === 'object'
+            ? payload.conceptMap
+            : payload;
+        const normalized = normalizeConceptMap(rawMap, nowIso);
+        if (!normalized) {
+          throw new Error('kind=concept_map 需要有效的 oneLiner 或 coreConcepts');
+        }
+        domain.conceptMap = normalized;
+        domain.updatedAt = nowIso;
+        return {
+          domainId: domain.id,
+          oneLiner: normalized.oneLiner,
+          coreConceptsCount: normalized.coreConcepts.length,
+        };
+      }
+
       if (args.kind === 'decomposition') {
+        if (payload.conceptMap !== undefined) {
+          const incomingConceptMap = normalizeConceptMap(payload.conceptMap, nowIso);
+          if (incomingConceptMap) domain.conceptMap = incomingConceptMap;
+        }
         if (payload.barrierMap && typeof payload.barrierMap === 'object') {
           const bm = payload.barrierMap as Partial<BarrierMap>;
           domain.barrierMap = {
@@ -1363,12 +1280,18 @@ export class StoreManager {
             title: String(n.title ?? `节点 ${idx + 1}`),
             phase: typeof n.phase === 'number' ? n.phase : idx + 1,
             stageKind: n.stageKind ?? 'intuition',
+            ...(normalizeNodeTier(n.tier) ? { tier: normalizeNodeTier(n.tier) } : {}),
+            ...(typeof n.parentConceptId === 'string' && n.parentConceptId.trim()
+              ? { parentConceptId: n.parentConceptId.trim() }
+              : {}),
             parentId: n.parentId,
             dependsOn: Array.isArray(n.dependsOn) ? n.dependsOn : [],
             status: n.status ?? 'todo',
             masteryLevel: typeof n.masteryLevel === 'number' ? Math.max(0, Math.min(5, n.masteryLevel)) : 0,
             difficultyKind: n.difficultyKind ?? 'easy-once-seen',
-            reviewIntervalDays: typeof n.reviewIntervalDays === 'number' ? n.reviewIntervalDays : 1,
+            ...(typeof n.reviewIntervalDays === 'number' && n.reviewIntervalDays > 0
+              ? { reviewIntervalDays: n.reviewIntervalDays }
+              : {}),
             ease: typeof n.ease === 'number' ? n.ease : 2.5,
             nextReviewAt: n.nextReviewAt,
             notes: typeof n.notes === 'string' ? n.notes : '',
@@ -1426,6 +1349,7 @@ export class StoreManager {
           const key = trickDedupKey(title, oneLiner);
           if (seenKeys.has(key)) continue;
           seenKeys.add(key);
+          const videoRef = normalizeVideoRef(raw.videoRef);
           const card: TrickCard = {
             id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : genId('trick'),
             ...(typeof raw.nodeId === 'string' && raw.nodeId.trim() ? { nodeId: raw.nodeId.trim() } : {}),
@@ -1436,6 +1360,7 @@ export class StoreManager {
             ...(typeof raw.boundary === 'string' && raw.boundary.trim() ? { boundary: raw.boundary.trim() } : {}),
             ...(typeof raw.source === 'string' && raw.source.trim() ? { source: raw.source.trim() } : {}),
             ...(typeof raw.pinned === 'boolean' ? { pinned: raw.pinned } : {}),
+            ...(videoRef ? { videoRef } : {}),
             status: 'saved',
             createdAt: nowIso,
             updatedAt: nowIso,
@@ -1446,6 +1371,102 @@ export class StoreManager {
         domain.tricks = existing;
         domain.updatedAt = nowIso;
         return { domainId: domain.id, addedTrickIds, totalTricks: existing.length };
+      }
+
+      if (args.kind === 'problem_map') {
+        const rawItems = Array.isArray(args.items)
+          ? args.items
+          : Array.isArray(payload.items)
+            ? payload.items
+            : Array.isArray(payload.problems)
+              ? payload.problems
+              : [payload];
+        const existing: ProblemMapItem[] = Array.isArray(domain.problemMap)
+          ? [...domain.problemMap]
+          : [];
+        const byKey = new Map<string, number>();
+        const byId = new Map<string, number>();
+        existing.forEach((p, idx) => {
+          byKey.set(problemDedupKey(p.conceptTag, p.title), idx);
+          byId.set(p.id, idx);
+        });
+
+        const addedProblemIds: string[] = [];
+        const updatedProblemIds: string[] = [];
+        let dedupedCount = 0;
+
+        for (const item of rawItems) {
+          if (!item || typeof item !== 'object') continue;
+          // Explicitly pick spoiler-free fields; never persist answer/explanation
+          const raw = item as Record<string, unknown>;
+          const conceptTag = typeof raw.conceptTag === 'string' ? raw.conceptTag.trim() : '';
+          const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+          if (!conceptTag || !title) continue;
+          const promptText =
+            typeof raw.prompt === 'string' && raw.prompt.trim() ? raw.prompt.trim() : title;
+          const nodeId =
+            typeof raw.nodeId === 'string' && raw.nodeId.trim() ? raw.nodeId.trim() : undefined;
+          const source = normalizeProblemSource(raw.source);
+          const rawId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : undefined;
+          const key = problemDedupKey(conceptTag, title);
+
+          const matchIdx =
+            (rawId !== undefined && byId.has(rawId) ? byId.get(rawId) : undefined) ??
+            byKey.get(key);
+
+          if (matchIdx !== undefined) {
+            const prev = existing[matchIdx];
+            const updated: ProblemMapItem = {
+              ...prev,
+              ...(raw.prompt && typeof raw.prompt === 'string' && raw.prompt.trim()
+                ? { prompt: promptText }
+                : {}),
+              ...(nodeId ? { nodeId } : {}),
+              ...(source ? { source } : {}),
+              updatedAt: nowIso,
+            };
+            existing[matchIdx] = updated;
+            updatedProblemIds.push(updated.id);
+            dedupedCount += 1;
+            continue;
+          }
+
+          const attemptsRaw = Number(raw.attempts);
+          const attempts =
+            Number.isFinite(attemptsRaw) && attemptsRaw >= 0 ? Math.floor(attemptsRaw) : 0;
+          const lastErrorReason =
+            typeof raw.lastErrorReason === 'string' && raw.lastErrorReason.trim()
+              ? raw.lastErrorReason.trim()
+              : undefined;
+          const nextId = rawId ?? genId('pm');
+          const created: ProblemMapItem = {
+            id: nextId,
+            ...(nodeId ? { nodeId } : {}),
+            conceptTag,
+            title,
+            ...(source ? { source } : {}),
+            prompt: promptText,
+            status: normalizeProblemStatus(raw.status),
+            attempts,
+            ...(lastErrorReason ? { lastErrorReason } : {}),
+            updatedAt: nowIso,
+          };
+          const newIdx = existing.length;
+          existing.push(created);
+          byKey.set(key, newIdx);
+          byId.set(created.id, newIdx);
+          addedProblemIds.push(created.id);
+        }
+
+        domain.problemMap = existing;
+        domain.updatedAt = nowIso;
+        return {
+          domainId: domain.id,
+          addedProblemIds,
+          updatedProblemIds,
+          dedupedCount,
+          totalProblems: existing.length,
+        };
       }
 
       // drill
@@ -1474,9 +1495,117 @@ export class StoreManager {
     });
   }
 
+  private ensureNodeInDomain(
+    domain: LearningDomain,
+    input: {
+      nodeId?: string;
+      title?: string;
+      phase?: number;
+      stageKind?: StageKind;
+      tier?: NodeTier;
+      parentConceptId?: string;
+      difficultyKind?: DifficultyKind;
+      status?: NodeStatus;
+      notes?: string;
+    },
+    nowIso: string,
+    options?: { activate?: boolean }
+  ): { node: RoadmapNode; created: boolean; matchedBy: 'id' | 'title' | 'created' } {
+    const trimmedId = String(input.nodeId ?? '').trim();
+    if (trimmedId) {
+      const byId = domain.nodes.find((n) => n.id === trimmedId);
+      if (byId) return { node: byId, created: false, matchedBy: 'id' };
+    }
+
+    const fuzzy = findFuzzyNodeByTitle(domain.nodes, input.title);
+    if (fuzzy) {
+      return { node: fuzzy, created: false, matchedBy: 'title' };
+    }
+
+    const maxPhase = domain.nodes.reduce((acc, n) => Math.max(acc, n.phase || 1), 1);
+    const phase =
+      typeof input.phase === 'number' && Number.isFinite(input.phase) && input.phase >= 1
+        ? Math.floor(input.phase)
+        : maxPhase;
+    const status: NodeStatus = input.status ?? 'learning';
+    const nodeId =
+      trimmedId && !domain.nodes.some((n) => n.id === trimmedId) ? trimmedId : genId('node');
+    const title = String(input.title ?? '').trim() || trimmedId || '新章节节点';
+
+    if (options?.activate !== false && status === 'learning') {
+      for (const prev of domain.nodes) {
+        if (prev.status === 'learning') {
+          prev.status = 'needs-review';
+          prev.updatedAt = nowIso;
+        }
+      }
+    }
+
+    const node: RoadmapNode = {
+      id: nodeId,
+      title,
+      phase,
+      stageKind: input.stageKind ?? 'formal',
+      ...(normalizeNodeTier(input.tier) ? { tier: normalizeNodeTier(input.tier) } : {}),
+      ...(typeof input.parentConceptId === 'string' && input.parentConceptId.trim()
+        ? { parentConceptId: input.parentConceptId.trim() }
+        : {}),
+      dependsOn: [],
+      status,
+      masteryLevel: 0,
+      difficultyKind: input.difficultyKind ?? 'core-hard',
+      ease: 2.5,
+      notes: typeof input.notes === 'string' ? input.notes : '',
+      updatedAt: nowIso,
+    };
+    domain.nodes.push(node);
+
+    if (options?.activate !== false && status === 'learning') {
+      if (domain.teachingBoard) {
+        domain.teachingBoard.mainlineNodeId = node.id;
+        domain.teachingBoard.mainlineGoal = node.title;
+        domain.teachingBoard.updatedAt = nowIso;
+      }
+    }
+    domain.updatedAt = nowIso;
+    return { node, created: true, matchedBy: 'created' };
+  }
+
+  public ensureNode(params: {
+    domainId?: string;
+    nodeId?: string;
+    title: string;
+    phase?: number;
+    stageKind?: StageKind;
+    difficultyKind?: DifficultyKind;
+    status?: NodeStatus;
+    notes?: string;
+  }) {
+    return this.mutate((store) => {
+      const domain =
+        store.domains.find((d) => d.id === (params.domainId ?? store.activeDomainId)) ??
+        store.domains[0] ??
+        null;
+      if (!domain) throw new Error('未找到学习领域');
+      return this.ensureNodeInDomain(domain, params, new Date().toISOString(), { activate: true });
+    });
+  }
+
   public commitLearningUpdate(args: {
     domainId?: string;
-    nodeUpdates?: Array<{ nodeId: string; masteryLevel?: number; status?: NodeStatus; notes?: string }>;
+    nodeUpdates?: Array<{
+      nodeId?: string;
+      title?: string;
+      phase?: number;
+      stageKind?: StageKind;
+      tier?: NodeTier;
+      parentConceptId?: string;
+      difficultyKind?: DifficultyKind;
+      autoCreateIfMissing?: boolean;
+      masteryLevel?: number;
+      status?: NodeStatus;
+      notes?: string;
+    }>;
     session?: {
       durationMinutes?: number;
       nodeIds?: string[];
@@ -1504,23 +1633,16 @@ export class StoreManager {
       reason: string;
       evidence: string;
     };
-    boardUpdate?: {
-      mainlineGoal?: string;
-      mainlineNodeId?: string;
-      notes?: Array<{ title?: string; content: string; kind?: BoardNoteKind }>;
-      addNote?: { title?: string; content: string; kind?: BoardNoteKind };
-      clearNotes?: boolean;
-      activeProblem?: Omit<BoardProblem, 'updatedAt'> & { updatedAt?: string };
-      addVisual?: {
-        id?: string;
-        title: string;
-        imagePath: string;
-        caption?: string;
-      };
-      clearProblem?: boolean;
-      clearVisuals?: boolean;
-    };
+    boardUpdate?: BoardUpdateInput | unknown;
     trickAdditions?: Array<Partial<TrickCard>>;
+    problemUpdates?: Array<{
+      id: string;
+      title?: string;
+      status?: ProblemStatus;
+      isCorrect?: boolean;
+      errorReason?: string;
+      incrementAttempts?: boolean;
+    }>;
     initialOnboarding?: Partial<LearnerProfile>;
   }) {
     return this.mutate((store) => {
@@ -1539,6 +1661,7 @@ export class StoreManager {
         proposalCreated: false,
         boardUpdated: false,
         tricksAdded: 0,
+        updatedProblems: 0,
         onboardingApplied: false,
         warnings: [] as string[],
       };
@@ -1570,22 +1693,96 @@ export class StoreManager {
 
       if (targetDomain && Array.isArray(args.nodeUpdates)) {
         let count = 0;
+        let createdCount = 0;
+        const matchedNodes: Array<{ requestedId?: string; requestedTitle?: string; resolvedId: string; matchedBy: 'id' | 'title' | 'created' }> = [];
+        let activatedNodeId: string | undefined;
         for (const u of args.nodeUpdates) {
-          const node = targetDomain.nodes.find((n) => n.id === u.nodeId);
-          if (!node) continue;
+          const trimmedId = String(u.nodeId ?? '').trim();
+          let node = trimmedId ? targetDomain.nodes.find((n) => n.id === trimmedId) ?? null : null;
+          let matchedBy: 'id' | 'title' | 'created' = 'id';
+
+          if (!node) {
+            const fuzzyQuery = u.title?.trim() || trimmedId;
+            if (fuzzyQuery) {
+              node = findFuzzyNodeByTitle(targetDomain.nodes, fuzzyQuery);
+              if (node) {
+                matchedBy = 'title';
+                warnings.push(
+                  u.title?.trim()
+                    ? `节点 ID "${trimmedId || '(空)'}" 未命中，已通过标题 "${u.title}" 模糊关联到 "${node.title}"（${node.id}）。`
+                    : `节点 ID "${trimmedId}" 未命中，已按标题兜底模糊关联到 "${node.title}"（${node.id}）。`
+                );
+              }
+            }
+          }
+
+          if (!node && u.autoCreateIfMissing && (u.title?.trim() || trimmedId)) {
+            const ensured = this.ensureNodeInDomain(targetDomain, u, nowIso, { activate: true });
+            node = ensured.node;
+            matchedBy = ensured.matchedBy;
+            if (ensured.created) {
+              createdCount += 1;
+              if (node.status === 'learning') activatedNodeId = node.id;
+              warnings.push(`已自动创建新节点 "${node.title}"（${node.id}）${node.status === 'learning' ? '并切换为当前活跃节点' : ''}。`);
+            }
+          }
+
+          if (!node) {
+            warnings.push(`未找到节点 "${trimmedId || u.title || '(空)'}"（可传 title 模糊匹配，或设 autoCreateIfMissing=true 自动创建）。`);
+            continue;
+          }
+
+          if (matchedBy !== 'created') {
+            if (u.status) node.status = u.status;
+            if (typeof u.notes === 'string') node.notes = u.notes;
+            const normTier = normalizeNodeTier(u.tier);
+            if (normTier) node.tier = normTier;
+            if (typeof u.parentConceptId === 'string' && u.parentConceptId.trim()) {
+              node.parentConceptId = u.parentConceptId.trim();
+            }
+          }
+
           if (typeof u.masteryLevel === 'number') {
             node.masteryLevel = Math.max(0, Math.min(5, Math.round(u.masteryLevel)));
-            const rev = computeNextReview(node.reviewIntervalDays, node.ease, node.masteryLevel, now);
-            node.reviewIntervalDays = rev.reviewIntervalDays;
-            node.ease = rev.ease;
-            node.nextReviewAt = rev.nextReviewAt;
+            if (!u.status && node.masteryLevel >= 4) {
+              node.status = 'mastered';
+            }
           }
-          if (u.status) node.status = u.status;
-          if (typeof u.notes === 'string') node.notes = u.notes;
+          const nodeNeedsReview =
+            u.status === 'needs-review' ||
+            (typeof u.masteryLevel === 'number' &&
+              u.status !== 'mastered' &&
+              node.masteryLevel >= 1 &&
+              node.masteryLevel <= 2);
+          const nodeMastered =
+            u.status === 'mastered' ||
+            (typeof u.masteryLevel === 'number' &&
+              u.status !== 'needs-review' &&
+              node.masteryLevel >= 3);
+          if (nodeNeedsReview) {
+            const rev = onWrongOrNeedsReview(nowIso);
+            node.reviewIntervalDays = rev.reviewIntervalDays;
+            node.nextReviewAt = rev.nextReviewAt;
+            node.lastReviewedAt = rev.lastReviewedAt;
+          } else if (nodeMastered) {
+            const rev = onSolvedOrMastered(node, nowIso);
+            node.reviewIntervalDays = rev.reviewIntervalDays;
+            node.nextReviewAt = rev.nextReviewAt;
+            node.lastReviewedAt = rev.lastReviewedAt;
+          }
           node.updatedAt = nowIso;
+          matchedNodes.push({
+            ...(trimmedId ? { requestedId: trimmedId } : {}),
+            ...(u.title?.trim() ? { requestedTitle: u.title.trim() } : {}),
+            resolvedId: node.id,
+            matchedBy,
+          });
           count++;
         }
         summary.updatedNodes = count;
+        if (createdCount > 0) summary.createdNodes = createdCount;
+        if (matchedNodes.length > 0) summary.matchedNodes = matchedNodes;
+        if (activatedNodeId) summary.activeNodeId = activatedNodeId;
         if (count > 0) targetDomain.updatedAt = nowIso;
       }
 
@@ -1660,81 +1857,105 @@ export class StoreManager {
         summary.proposalId = prop.id;
       }
 
-      if (targetDomain && args.boardUpdate) {
-        const bu = args.boardUpdate;
-        if ((Array.isArray(bu.notes) || bu.clearNotes) && isBoardNonEmpty(targetDomain.teachingBoard)) {
-          archiveBoardIntoHistory(targetDomain, nowIso);
+      if (targetDomain && args.boardUpdate !== undefined && args.boardUpdate !== null) {
+        const parsedBoard = parseBoardUpdateInput(args.boardUpdate);
+        if (parsedBoard.warnings.length > 0) {
+          warnings.push(...parsedBoard.warnings);
         }
-        const board: TeachingBoard = targetDomain.teachingBoard
-          ? {
-              ...targetDomain.teachingBoard,
-              notes: Array.isArray(targetDomain.teachingBoard.notes)
-                ? [...targetDomain.teachingBoard.notes]
-                : [],
-              visuals: [...targetDomain.teachingBoard.visuals],
-            }
-          : { notes: [], visuals: [], updatedAt: nowIso };
+        const bu = parsedBoard.value;
+        if (bu) {
+          if ((Array.isArray(bu.notes) || bu.clearNotes) && isBoardNonEmpty(targetDomain.teachingBoard)) {
+            archiveBoardIntoHistory(targetDomain, nowIso);
+          }
+          const board: TeachingBoard = targetDomain.teachingBoard
+            ? {
+                ...targetDomain.teachingBoard,
+                notes: Array.isArray(targetDomain.teachingBoard.notes)
+                  ? [...targetDomain.teachingBoard.notes]
+                  : [],
+                visuals: [...targetDomain.teachingBoard.visuals],
+              }
+            : { notes: [], visuals: [], updatedAt: nowIso };
 
-        if (typeof bu.mainlineGoal === 'string') {
-          board.mainlineGoal = bu.mainlineGoal.trim();
-        }
-        if (typeof bu.mainlineNodeId === 'string') {
-          board.mainlineNodeId = bu.mainlineNodeId.trim();
-        }
-        if (bu.clearNotes) {
-          board.notes = [];
-        } else if (Array.isArray(bu.notes)) {
-          board.notes = bu.notes
-            .filter((n) => n && typeof n.content === 'string' && n.content.trim())
-            .slice(-MAX_BOARD_NOTES)
-            .map((n): BoardNote => ({
+          if (typeof bu.mainlineGoal === 'string') {
+            board.mainlineGoal = bu.mainlineGoal.trim();
+          }
+          if (typeof bu.mainlineNodeId === 'string') {
+            board.mainlineNodeId = bu.mainlineNodeId.trim();
+          }
+          if (bu.clearNotes) {
+            board.notes = [];
+          } else if (Array.isArray(bu.notes)) {
+            board.notes = bu.notes
+              .filter((n) => n && typeof n.content === 'string' && n.content.trim())
+              .slice(-MAX_BOARD_NOTES)
+              .map((n): BoardNote => {
+                const videoRef = normalizeVideoRef(n.videoRef);
+                return {
+                  id: genId('note'),
+                  ...(n.title ? { title: String(n.title).trim() } : {}),
+                  content: String(n.content).trim(),
+                  kind: n.kind ?? 'concept',
+                  ...(videoRef ? { videoRef } : {}),
+                  createdAt: nowIso,
+                };
+              });
+          } else if (bu.addNote && bu.addNote.content && bu.addNote.content.trim()) {
+            const videoRef = normalizeVideoRef(bu.addNote.videoRef);
+            const nextNote: BoardNote = {
               id: genId('note'),
-              ...(n.title ? { title: String(n.title).trim() } : {}),
-              content: String(n.content).trim(),
-              kind: n.kind ?? 'concept',
+              ...(bu.addNote.title ? { title: String(bu.addNote.title).trim() } : {}),
+              content: String(bu.addNote.content).trim(),
+              kind: bu.addNote.kind ?? 'concept',
+              ...(videoRef ? { videoRef } : {}),
               createdAt: nowIso,
-            }));
-        } else if (bu.addNote && bu.addNote.content && bu.addNote.content.trim()) {
-          const nextNote: BoardNote = {
-            id: genId('note'),
-            ...(bu.addNote.title ? { title: String(bu.addNote.title).trim() } : {}),
-            content: String(bu.addNote.content).trim(),
-            kind: bu.addNote.kind ?? 'concept',
-            createdAt: nowIso,
-          };
-          board.notes = [...(board.notes ?? []), nextNote].slice(-MAX_BOARD_NOTES);
+            };
+            board.notes = [...(board.notes ?? []), nextNote].slice(-MAX_BOARD_NOTES);
+          }
+          if (bu.clearProblem) {
+            delete board.activeProblem;
+          } else if (bu.activeProblem && bu.activeProblem.stem) {
+            board.activeProblem = {
+              ...(bu.activeProblem.problemId ? { problemId: bu.activeProblem.problemId } : {}),
+              title: bu.activeProblem.title || '当前例题',
+              stem: bu.activeProblem.stem,
+              ...(Array.isArray(bu.activeProblem.constants)
+                ? { constants: bu.activeProblem.constants.map(String) }
+                : {}),
+              ...(bu.activeProblem.currentStep ? { currentStep: bu.activeProblem.currentStep } : {}),
+              updatedAt: nowIso,
+            };
+          }
+          if (bu.clearVisuals) {
+            board.visuals = [];
+          } else if (bu.addVisual && bu.addVisual.imagePath) {
+            const newVisual: BoardVisual = {
+              id: bu.addVisual.id || genId('vis'),
+              title: bu.addVisual.title || '随堂图示',
+              imagePath: bu.addVisual.imagePath,
+              ...(bu.addVisual.caption ? { caption: bu.addVisual.caption } : {}),
+              createdAt: nowIso,
+            };
+            const deduped = board.visuals.filter((v) => v.imagePath !== newVisual.imagePath);
+            deduped.push(newVisual);
+            board.visuals = deduped.slice(-MAX_BOARD_VISUALS);
+          }
+          board.updatedAt = nowIso;
+          targetDomain.teachingBoard = board;
+          targetDomain.updatedAt = nowIso;
+          ensureMainlineNodeFromBoard(targetDomain, board.mainlineGoal, nowIso);
+          if (!bu.clearProblem && bu.activeProblem && board.activeProblem) {
+            const syncedProblem = syncActiveProblemToProblemMap(
+              targetDomain,
+              board.activeProblem,
+              nowIso
+            );
+            if (syncedProblem && !board.activeProblem.problemId) {
+              board.activeProblem.problemId = syncedProblem.problem.id;
+            }
+          }
+          summary.boardUpdated = true;
         }
-        if (bu.clearProblem) {
-          delete board.activeProblem;
-        } else if (bu.activeProblem && bu.activeProblem.stem) {
-          board.activeProblem = {
-            title: bu.activeProblem.title || '当前例题',
-            stem: bu.activeProblem.stem,
-            ...(Array.isArray(bu.activeProblem.constants)
-              ? { constants: bu.activeProblem.constants.map(String) }
-              : {}),
-            ...(bu.activeProblem.currentStep ? { currentStep: bu.activeProblem.currentStep } : {}),
-            updatedAt: nowIso,
-          };
-        }
-        if (bu.clearVisuals) {
-          board.visuals = [];
-        } else if (bu.addVisual && bu.addVisual.imagePath) {
-          const newVisual: BoardVisual = {
-            id: bu.addVisual.id || genId('vis'),
-            title: bu.addVisual.title || '随堂图示',
-            imagePath: bu.addVisual.imagePath,
-            ...(bu.addVisual.caption ? { caption: bu.addVisual.caption } : {}),
-            createdAt: nowIso,
-          };
-          const deduped = board.visuals.filter((v) => v.imagePath !== newVisual.imagePath);
-          deduped.push(newVisual);
-          board.visuals = deduped.slice(-MAX_BOARD_VISUALS);
-        }
-        board.updatedAt = nowIso;
-        targetDomain.teachingBoard = board;
-        targetDomain.updatedAt = nowIso;
-        summary.boardUpdated = true;
       }
 
       if (targetDomain && Array.isArray(args.trickAdditions) && args.trickAdditions.length > 0) {
@@ -1749,6 +1970,7 @@ export class StoreManager {
           const key = trickDedupKey(title, oneLiner);
           if (seenKeys.has(key)) continue;
           seenKeys.add(key);
+          const videoRef = normalizeVideoRef(raw.videoRef);
           const card: TrickCard = {
             id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : genId('trick'),
             ...(typeof raw.nodeId === 'string' && raw.nodeId.trim() ? { nodeId: raw.nodeId.trim() } : {}),
@@ -1759,6 +1981,7 @@ export class StoreManager {
             ...(typeof raw.boundary === 'string' && raw.boundary.trim() ? { boundary: raw.boundary.trim() } : {}),
             ...(typeof raw.source === 'string' && raw.source.trim() ? { source: raw.source.trim() } : {}),
             ...(typeof raw.pinned === 'boolean' ? { pinned: raw.pinned } : {}),
+            ...(videoRef ? { videoRef } : {}),
             status: 'saved',
             createdAt: nowIso,
             updatedAt: nowIso,
@@ -1771,6 +1994,75 @@ export class StoreManager {
           targetDomain.updatedAt = nowIso;
         }
         summary.tricksAdded = added;
+      }
+
+      if (targetDomain && Array.isArray(args.problemUpdates) && args.problemUpdates.length > 0) {
+        const items = Array.isArray(targetDomain.problemMap) ? [...targetDomain.problemMap] : [];
+        let updatedProblems = 0;
+        for (const pu of args.problemUpdates) {
+          if (!pu || typeof pu !== 'object') continue;
+          const targetId = String(pu.id ?? '').trim();
+          const fallbackTitle = typeof pu.title === 'string' ? pu.title.trim().toLowerCase() : '';
+          let idx = targetId ? items.findIndex((p) => p.id === targetId) : -1;
+          if (idx === -1 && fallbackTitle) {
+            idx = items.findIndex((p) => p.title.trim().toLowerCase() === fallbackTitle);
+          }
+          if (idx === -1) {
+            warnings.push(`未找到题库条目 "${targetId || pu.title || '(空)'}"，请先确认 problemCoverage 或通过 save_learning_plan(kind="problem_map") 录入。`);
+            continue;
+          }
+          const prev = items[idx];
+          const trimmedErr = typeof pu.errorReason === 'string' ? pu.errorReason.trim() : undefined;
+          const nextStatus: ProblemStatus =
+            typeof pu.isCorrect === 'boolean'
+              ? pu.isCorrect
+                ? 'solved'
+                : 'needs_review'
+              : pu.status && PROBLEM_STATUSES.has(pu.status)
+                ? pu.status
+                : trimmedErr
+                  ? 'needs_review'
+                  : prev.status;
+          const shouldIncrement =
+            pu.incrementAttempts === true ||
+            (pu.incrementAttempts !== false &&
+              (typeof pu.isCorrect === 'boolean' ||
+                nextStatus === 'solved' ||
+                nextStatus === 'needs_review'));
+          const nextItem: ProblemMapItem = {
+            ...prev,
+            status: nextStatus,
+            attempts: Math.max(0, prev.attempts + (shouldIncrement ? 1 : 0)),
+            updatedAt: nowIso,
+          };
+          if (typeof pu.errorReason === 'string') {
+            if (trimmedErr) {
+              nextItem.lastErrorReason = trimmedErr;
+            } else {
+              delete nextItem.lastErrorReason;
+            }
+          } else if (nextStatus === 'solved') {
+            delete nextItem.lastErrorReason;
+          }
+          if (nextStatus === 'solved') {
+            const schedule = onSolvedOrMastered(prev, nowIso);
+            nextItem.reviewIntervalDays = schedule.reviewIntervalDays;
+            nextItem.nextReviewAt = schedule.nextReviewAt;
+            nextItem.lastReviewedAt = schedule.lastReviewedAt;
+          } else if (nextStatus === 'needs_review') {
+            const schedule = onWrongOrNeedsReview(nowIso);
+            nextItem.reviewIntervalDays = schedule.reviewIntervalDays;
+            nextItem.nextReviewAt = schedule.nextReviewAt;
+            nextItem.lastReviewedAt = schedule.lastReviewedAt;
+          }
+          items[idx] = nextItem;
+          updatedProblems += 1;
+        }
+        if (updatedProblems > 0) {
+          targetDomain.problemMap = items;
+          targetDomain.updatedAt = nowIso;
+        }
+        summary.updatedProblems = updatedProblems;
       }
 
       return summary;
@@ -1789,6 +2081,7 @@ export class StoreManager {
     source?: string;
     pinned?: boolean;
     status?: TrickStatus;
+    videoRef?: BoardVideoRef;
   }) {
     return this.mutate((store) => {
       const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
@@ -1821,6 +2114,7 @@ export class StoreManager {
               : {}),
             ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
             ...(args.status === 'saved' || args.status === 'draft' ? { status: args.status } : {}),
+            ...(args.videoRef !== undefined ? { videoRef: normalizeVideoRef(args.videoRef) } : {}),
             updatedAt: nowIso,
           };
           tricks[idx] = updated;
@@ -1835,6 +2129,7 @@ export class StoreManager {
       if (!title || !oneLiner) {
         throw new Error('新建口诀需要非空的 title 和 oneLiner');
       }
+      const videoRef = normalizeVideoRef(args.videoRef);
       const created: TrickCard = {
         id: typeof args.id === 'string' && args.id.trim() ? args.id.trim() : genId('trick'),
         ...(typeof args.nodeId === 'string' && args.nodeId.trim()
@@ -1849,6 +2144,7 @@ export class StoreManager {
           : {}),
         ...(typeof args.source === 'string' && args.source.trim() ? { source: args.source.trim() } : {}),
         ...(typeof args.pinned === 'boolean' ? { pinned: args.pinned } : {}),
+        ...(videoRef ? { videoRef } : {}),
         status: args.status === 'draft' ? 'draft' : 'saved',
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -1901,6 +2197,7 @@ export class StoreManager {
         title: trick.title,
         content: formatTrickNoteContent(trick),
         kind: 'trick',
+        ...(trick.videoRef ? { videoRef: trick.videoRef } : {}),
         createdAt: nowIso,
       };
       board.notes = [...(board.notes ?? []), note].slice(-MAX_BOARD_NOTES);
@@ -1908,6 +2205,180 @@ export class StoreManager {
       domain.teachingBoard = board;
       domain.updatedAt = nowIso;
       return { pinned: true, note: structuredClone(note), boardNotesCount: board.notes.length };
+    });
+  }
+
+  public loadProblemToBoard(args: { domainId?: string; problemId: string }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const items = Array.isArray(domain.problemMap) ? [...domain.problemMap] : [];
+      const idx = items.findIndex((p) => p.id === args.problemId);
+      if (idx === -1) throw new Error(`找不到题库条目: ${args.problemId}`);
+
+      const nowIso = new Date().toISOString();
+      const prev = items[idx];
+      const updatedItem: ProblemMapItem = {
+        ...prev,
+        status: prev.status === 'todo' ? 'in_progress' : prev.status,
+        updatedAt: nowIso,
+      };
+      items[idx] = updatedItem;
+      domain.problemMap = items;
+
+      const board: TeachingBoard = domain.teachingBoard
+        ? {
+            ...domain.teachingBoard,
+            notes: Array.isArray(domain.teachingBoard.notes)
+              ? [...domain.teachingBoard.notes]
+              : [],
+            visuals: Array.isArray(domain.teachingBoard.visuals)
+              ? [...domain.teachingBoard.visuals]
+              : [],
+          }
+        : { notes: [], visuals: [], updatedAt: nowIso };
+
+      const constants: string[] = [`考点：${updatedItem.conceptTag}`];
+      const srcLabel = problemSourceLabel(updatedItem.source);
+      if (srcLabel) constants.push(`来源：${srcLabel}`);
+      if (updatedItem.nodeId) {
+        const nodeTitle = domain.nodes.find((n) => n.id === updatedItem.nodeId)?.title;
+        if (nodeTitle) constants.push(`节点：${nodeTitle}`);
+      }
+
+      const activeProblem: BoardProblem = {
+        problemId: updatedItem.id,
+        title: `${updatedItem.conceptTag} · ${updatedItem.title}`,
+        stem: updatedItem.prompt,
+        constants,
+        ...(updatedItem.status === 'needs_review' && updatedItem.lastErrorReason
+          ? { currentStep: `上次错因：${updatedItem.lastErrorReason}` }
+          : {}),
+        updatedAt: nowIso,
+      };
+
+      board.activeProblem = activeProblem;
+      board.updatedAt = nowIso;
+      domain.teachingBoard = board;
+      domain.updatedAt = nowIso;
+
+      return {
+        loaded: true,
+        problem: structuredClone(updatedItem),
+        activeProblem: structuredClone(activeProblem),
+      };
+    });
+  }
+
+  public updateProblemStatus(args: {
+    domainId?: string;
+    problemId: string;
+    status: ProblemStatus;
+    errorReason?: string;
+  }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const items = Array.isArray(domain.problemMap) ? [...domain.problemMap] : [];
+      const idx = items.findIndex((p) => p.id === args.problemId);
+      if (idx === -1) throw new Error(`找不到题库条目: ${args.problemId}`);
+      if (!PROBLEM_STATUSES.has(args.status)) {
+        throw new Error(`不支持的题目状态: ${String(args.status)}`);
+      }
+
+      const nowIso = new Date().toISOString();
+      const prev = items[idx];
+      const trimmedErr = typeof args.errorReason === 'string' ? args.errorReason.trim() : undefined;
+      const shouldInc =
+        ((args.status === 'solved' || args.status === 'needs_review') &&
+          prev.status !== args.status) ||
+        Boolean(trimmedErr);
+
+      const updated: ProblemMapItem = {
+        ...prev,
+        status: args.status,
+        attempts: Math.max(0, prev.attempts + (shouldInc ? 1 : 0)),
+        updatedAt: nowIso,
+      };
+      if (typeof args.errorReason === 'string') {
+        if (trimmedErr) {
+          updated.lastErrorReason = trimmedErr;
+        } else {
+          delete updated.lastErrorReason;
+        }
+      } else if (args.status === 'solved') {
+        delete updated.lastErrorReason;
+      }
+      if (args.status === 'solved') {
+        const schedule = onSolvedOrMastered(prev, nowIso);
+        updated.reviewIntervalDays = schedule.reviewIntervalDays;
+        updated.nextReviewAt = schedule.nextReviewAt;
+        updated.lastReviewedAt = schedule.lastReviewedAt;
+      } else if (args.status === 'needs_review') {
+        const schedule = onWrongOrNeedsReview(nowIso);
+        updated.reviewIntervalDays = schedule.reviewIntervalDays;
+        updated.nextReviewAt = schedule.nextReviewAt;
+        updated.lastReviewedAt = schedule.lastReviewedAt;
+      }
+
+      items[idx] = updated;
+      domain.problemMap = items;
+      domain.updatedAt = nowIso;
+      return { updated: true, problem: structuredClone(updated) };
+    });
+  }
+
+  public snoozeWarmup(args?: {
+    domainId?: string;
+    targets?: SnoozeTargetInput[];
+    snoozeDays?: number;
+    now?: Date;
+  }) {
+    return this.mutate((store) => {
+      const domain =
+        store.domains.find((d) => d.id === (args?.domainId ?? store.activeDomainId)) ??
+        store.domains[0] ??
+        null;
+      if (!domain) {
+        return { snoozedProblems: 0, snoozedNodes: 0 };
+      }
+      const nowIso = (args?.now ?? new Date()).toISOString();
+      const activeNode =
+        domain.nodes.find((n) => n.status === 'learning') ??
+        domain.nodes.find((n) => n.status === 'needs-review') ??
+        domain.nodes.find((n) => n.status === 'todo') ??
+        domain.nodes[0] ??
+        null;
+      const targets: SnoozeTargetInput[] =
+        Array.isArray(args?.targets) && args.targets.length > 0
+          ? args.targets
+          : computeWarmupSuggestions(domain, activeNode, nowIso).map((s) => ({
+              targetKind: s.targetKind,
+              targetId: s.targetId,
+            }));
+      if (targets.length === 0) {
+        return { snoozedProblems: 0, snoozedNodes: 0 };
+      }
+      const res = snoozeDomainWarmupItems(domain, targets, nowIso, args?.snoozeDays);
+      if (res.snoozedProblems > 0 || res.snoozedNodes > 0) {
+        domain.updatedAt = nowIso;
+      }
+      return res;
+    });
+  }
+
+  public deleteProblemMapItem(args: { domainId?: string; problemId: string }) {
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const prev = Array.isArray(domain.problemMap) ? domain.problemMap : [];
+      const next = prev.filter((p) => p.id !== args.problemId);
+      const deleted = next.length !== prev.length;
+      if (deleted) {
+        domain.problemMap = next;
+        domain.updatedAt = new Date().toISOString();
+      }
+      return { deleted, totalProblems: next.length };
     });
   }
 
@@ -1919,6 +2390,116 @@ export class StoreManager {
       domainCount: next.domains.length,
       activeDomainId: next.activeDomainId,
     };
+  }
+
+  public updateBoardNote(args: {
+    action: 'add' | 'update' | 'delete';
+    domainId?: string;
+    noteId?: string;
+    title?: string;
+    content?: string;
+    kind?: BoardNoteKind;
+  }) {
+    const validKinds = new Set<BoardNoteKind>(['concept', 'formula', 'step', 'warning', 'trick']);
+    return this.mutate((store) => {
+      const domain = store.domains.find((d) => d.id === (args.domainId ?? store.activeDomainId));
+      if (!domain) throw new Error('找不到目标领域');
+      const nowIso = new Date().toISOString();
+      const notes: BoardNote[] = Array.isArray(domain.teachingBoard?.notes)
+        ? [...domain.teachingBoard.notes]
+        : [];
+      const board: TeachingBoard = domain.teachingBoard
+        ? {
+            ...domain.teachingBoard,
+            notes,
+            visuals: Array.isArray(domain.teachingBoard.visuals)
+              ? [...domain.teachingBoard.visuals]
+              : [],
+          }
+        : { notes, visuals: [], updatedAt: nowIso };
+
+      if (args.action === 'add') {
+        const content = typeof args.content === 'string' ? args.content.trim() : '';
+        if (!content) throw new Error('板书内容不能为空');
+        if (notes.length >= MAX_BOARD_NOTES) {
+          throw new Error(`单页板书最多保留 ${MAX_BOARD_NOTES} 块，请先归档新页或精简旧块`);
+        }
+        const kind: BoardNoteKind =
+          args.kind && validKinds.has(args.kind) ? args.kind : 'concept';
+        const title = typeof args.title === 'string' ? args.title.trim() : '';
+        const note: BoardNote = {
+          id: genId('note'),
+          ...(title ? { title } : {}),
+          content,
+          kind,
+          createdAt: nowIso,
+        };
+        notes.push(note);
+        board.notes = notes;
+        board.updatedAt = nowIso;
+        domain.teachingBoard = board;
+        domain.updatedAt = nowIso;
+        return {
+          action: 'add' as const,
+          note: structuredClone(note),
+          boardNotesCount: notes.length,
+        };
+      }
+
+      if (args.action === 'update') {
+        const noteId = typeof args.noteId === 'string' ? args.noteId.trim() : '';
+        if (!noteId) throw new Error('缺少 noteId');
+        const idx = notes.findIndex((n) => n.id === noteId);
+        if (idx === -1) throw new Error(`找不到板书条目: ${noteId}`);
+        const prev = notes[idx];
+        const nextContent =
+          args.content !== undefined ? args.content.trim() : prev.content;
+        if (!nextContent) throw new Error('板书内容不能为空');
+        const nextKind: BoardNoteKind =
+          args.kind && validKinds.has(args.kind) ? args.kind : (prev.kind ?? 'concept');
+        const nextTitle =
+          args.title !== undefined ? args.title.trim() : prev.title;
+        const updated: BoardNote = {
+          id: prev.id,
+          ...(nextTitle ? { title: nextTitle } : {}),
+          content: nextContent,
+          kind: nextKind,
+          ...(prev.videoRef ? { videoRef: prev.videoRef } : {}),
+          createdAt: prev.createdAt,
+        };
+        notes[idx] = updated;
+        board.notes = notes;
+        board.updatedAt = nowIso;
+        domain.teachingBoard = board;
+        domain.updatedAt = nowIso;
+        return {
+          action: 'update' as const,
+          note: structuredClone(updated),
+          boardNotesCount: notes.length,
+        };
+      }
+
+      if (args.action === 'delete') {
+        const noteId = typeof args.noteId === 'string' ? args.noteId.trim() : '';
+        if (!noteId) throw new Error('缺少 noteId');
+        const before = notes.length;
+        const nextNotes = notes.filter((n) => n.id !== noteId);
+        const deleted = nextNotes.length !== before;
+        board.notes = nextNotes;
+        if (deleted) {
+          board.updatedAt = nowIso;
+          domain.teachingBoard = board;
+          domain.updatedAt = nowIso;
+        }
+        return {
+          action: 'delete' as const,
+          deleted,
+          boardNotesCount: nextNotes.length,
+        };
+      }
+
+      throw new Error(`不支持的板书操作: ${String(args.action)}`);
+    });
   }
 
   public clearBoard(
@@ -2202,7 +2783,18 @@ export class StoreManager {
   public pullLatestFeishuPhoto(domainId?: string) {
     const imagePath = this.findLatestInboxImagePath();
     if (!imagePath) {
-      return { pulled: false as const, message: '收件箱暂无飞书照片' };
+      const status = loadFeishuStatus(this.dataDir);
+      if (!status.configured) {
+        return {
+          pulled: false as const,
+          message:
+            '尚未配置飞书长连接（feishu.json 或 FEISHU_APP_ID / FEISHU_APP_SECRET），详见 docs/feishu-setup.md',
+        };
+      }
+      return {
+        pulled: false as const,
+        message: '收件箱暂无飞书照片（向飞书机器人发送照片后会自动落入收件箱）',
+      };
     }
     const filename = path.basename(imagePath);
     return this.mutate((store) => {
@@ -2286,6 +2878,7 @@ export class StoreManager {
           title: matchingTricks[0].title,
           content: formatTrickNoteContent(matchingTricks[0]),
           kind: 'trick',
+          ...(matchingTricks[0].videoRef ? { videoRef: matchingTricks[0].videoRef } : {}),
           createdAt: nowIso,
         });
       }

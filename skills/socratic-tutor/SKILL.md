@@ -60,6 +60,8 @@ description: 基于学习画像与实时注意力分的苏格拉底式单问互�
   - **第 1 轮（Hook + 上板）**：聊天框给「① 3 秒人话 + ② 一句口诀（`strict` 模式先只给①，卡壳后再亮②）+ 1 个轻启动问」；同步调用 `open_enkyklios` 把 `kind="trick"` 卡片与核心骨架写上黑板。
   - **第 2 轮（推透 + 验证）**：顺着黑板推完关键一步（必要时补 1 张 `matplotlib` 图并钉上黑板），再抛「④ 1 道最小变式题（正例秒杀或边界反例）」验收。
 - **沉淀**：用户认可的新口诀/神类比，通过 `commit_learning_update(trickAdditions=...)` 或 `save_learning_plan(kind="trick")` 持久化。
+- **0→1 原片空降**：新概念破冰命中高赞单点科普/名师片段时，在大黑板 `notes` 附上 `videoRef`（`bvid` + `startSec`），先看 3 分钟原片再切入追问。
+- **顺着原片追问**：用户问「第 X 分 Y 秒没听懂」时，用 `dist/bili-cli.mjs around <bvid> <mm:ss>` 拉取前后 90 秒原话，严格沿着原视频的比喻与逻辑继续解释，不另起炉灶。
 
 ## 5. 强制收尾 Checkpoint
 会话告一段落或准备切换节点/领域前，**必须**调用 `commit_learning_update`：

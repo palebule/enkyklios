@@ -12,8 +12,9 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import util from 'node:util';
 import { StoreManager } from './store.ts';
-import { maybeStartFeishuBridge } from './feishu-bridge.ts';
+import { maybeStartFeishuBridge, stopFeishuBridge } from './feishu-bridge.ts';
 import { startDataWatchers } from './watcher.ts';
+import { cleanupBiliTempDirs } from './bili-ingest.ts';
 import {
   APP_MIME_TYPE,
   APP_RESOURCE_URI,
@@ -31,7 +32,10 @@ function parseDataDir(argv: string[]): string {
       return argv[i + 1].trim();
     }
   }
-  const envDir = process.env.ENKYKLIOS_DATA_DIR?.trim() || process.env.LEARN_COMPASS_DATA_DIR?.trim();
+  const envDir =
+    process.env.PLUGIN_DATA?.trim() ||
+    process.env.ENKYKLIOS_DATA_DIR?.trim() ||
+    process.env.LEARN_COMPASS_DATA_DIR?.trim();
   if (envDir) return envDir;
   return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'enkyklios');
 }
@@ -139,24 +143,46 @@ async function main() {
 
   // Start lightweight non-blocking directory watchers for visuals/ and inbox/images/.
   const watchers = startDataWatchers(store, dataDir);
-  const cleanupWatchers = () => {
+  let feishuClient: Awaited<ReturnType<typeof maybeStartFeishuBridge>> = null;
+  let shuttingDown = false;
+  const cleanupResources = () => {
+    shuttingDown = true;
+    cleanupBiliTempDirs();
     watchers.close();
+    if (feishuClient) {
+      const clientToClose = feishuClient;
+      feishuClient = null;
+      stopFeishuBridge(clientToClose);
+    }
   };
   const cleanupAndExit = () => {
-    cleanupWatchers();
+    cleanupResources();
     process.exit(0);
   };
   const prevOnClose = transport.onclose;
   transport.onclose = () => {
-    cleanupWatchers();
+    cleanupResources();
     prevOnClose?.();
   };
   process.once('SIGINT', cleanupAndExit);
   process.once('SIGTERM', cleanupAndExit);
-  process.once('exit', cleanupWatchers);
+  process.once('exit', cleanupResources);
 
   // Optional: start Feishu WebSocket long-connection bridge if configured.
-  maybeStartFeishuBridge(store, dataDir);
+  maybeStartFeishuBridge(store, dataDir)
+    .then((wsClient) => {
+      if (!wsClient) return;
+      if (shuttingDown) {
+        stopFeishuBridge(wsClient);
+        return;
+      }
+      feishuClient = wsClient;
+    })
+    .catch((err) => {
+      process.stderr.write(
+        `[enkyklios:feishu] 启动飞书桥接失败: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`
+      );
+    });
 }
 
 main().catch((err) => {

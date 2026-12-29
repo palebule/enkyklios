@@ -7,14 +7,32 @@ interface BoardTextProps {
   className?: string;
 }
 
+const KATEX_CACHE_MAX = 256;
+const katexCache = new Map<string, string>();
+
 function renderKatex(tex: string, displayMode: boolean): string {
+  const trimmed = tex.trim();
+  if (!trimmed) return '';
+  const cacheKey = `${displayMode ? 'D' : 'I'}:${trimmed}`;
+  if (katexCache.has(cacheKey)) {
+    const cached = katexCache.get(cacheKey)!;
+    katexCache.delete(cacheKey);
+    katexCache.set(cacheKey, cached);
+    return cached;
+  }
   try {
-    return katex.renderToString(tex.trim(), {
+    const rendered = katex.renderToString(trimmed, {
       displayMode,
       throwOnError: false,
       strict: 'ignore',
       trust: false,
     });
+    if (katexCache.size >= KATEX_CACHE_MAX) {
+      const oldest = katexCache.keys().next().value;
+      if (oldest !== undefined) katexCache.delete(oldest);
+    }
+    katexCache.set(cacheKey, rendered);
+    return rendered;
   } catch {
     return '';
   }
@@ -122,81 +140,85 @@ function splitBlocks(input: string): BlockSegment[] {
   return segs;
 }
 
-export function BoardText({ text, inline = false, className }: BoardTextProps) {
-  if (!text) return null;
-  if (inline) {
-    return <span className={className}>{renderInlineNodes(text, 'in')}</span>;
-  }
+function BoardTextInner({ text, inline = false, className }: BoardTextProps) {
+  return React.useMemo(() => {
+    if (!text) return null;
+    if (inline) {
+      return <span className={className}>{renderInlineNodes(text, 'in')}</span>;
+    }
 
-  const blocks = splitBlocks(text);
-  return (
-    <div className={className ? `board-richtext ${className}` : 'board-richtext'}>
-      {blocks.map((block, bi) => {
-        if (block.type === 'display-math') {
-          const html = renderKatex(block.value, true);
-          return html ? (
-            <div
-              key={`dm-${bi}`}
-              className="bt-math-block"
-              dangerouslySetInnerHTML={{ __html: html }}
-            />
-          ) : (
-            <pre key={`dm-${bi}`} className="bt-math-fallback">
-              {block.value}
-            </pre>
-          );
-        }
+    const blocks = splitBlocks(text);
+    return (
+      <div className={className ? `board-richtext ${className}` : 'board-richtext'}>
+        {blocks.map((block, bi) => {
+          if (block.type === 'display-math') {
+            const html = renderKatex(block.value, true);
+            return html ? (
+              <div
+                key={`dm-${bi}`}
+                className="bt-math-block"
+                dangerouslySetInnerHTML={{ __html: html }}
+              />
+            ) : (
+              <pre key={`dm-${bi}`} className="bt-math-fallback">
+                {block.value}
+              </pre>
+            );
+          }
 
-        const lines = block.value.split('\n');
-        const nodes: React.ReactNode[] = [];
-        lines.forEach((rawLine, li) => {
-          const line = rawLine.trim();
-          if (!line) {
-            if (nodes.length > 0) {
-              nodes.push(<div key={`sp-${bi}-${li}`} className="bt-gap" />);
+          const lines = block.value.split('\n');
+          const nodes: React.ReactNode[] = [];
+          lines.forEach((rawLine, li) => {
+            const line = rawLine.trim();
+            if (!line) {
+              if (nodes.length > 0) {
+                nodes.push(<div key={`sp-${bi}-${li}`} className="bt-gap" />);
+              }
+              return;
             }
-            return;
-          }
 
-          const ordMatch = line.match(/^(\d+)[\.、\)]\s+(.*)$/);
-          if (ordMatch) {
+            const ordMatch = line.match(/^(\d+)[\.、\)]\s+(.*)$/);
+            if (ordMatch) {
+              nodes.push(
+                <div key={`ol-${bi}-${li}`} className="bt-step-line">
+                  <span className="bt-step-num">{ordMatch[1]}</span>
+                  <span className="bt-step-body">
+                    {renderInlineNodes(ordMatch[2], `olb-${bi}-${li}`)}
+                  </span>
+                </div>
+              );
+              return;
+            }
+
+            const ulMatch = line.match(/^[-*•]\s+(.*)$/);
+            if (ulMatch) {
+              nodes.push(
+                <div key={`ul-${bi}-${li}`} className="bt-bullet-line">
+                  <span className="bt-bullet-dot" aria-hidden="true">•</span>
+                  <span className="bt-step-body">
+                    {renderInlineNodes(ulMatch[1], `ulb-${bi}-${li}`)}
+                  </span>
+                </div>
+              );
+              return;
+            }
+
             nodes.push(
-              <div key={`ol-${bi}-${li}`} className="bt-step-line">
-                <span className="bt-step-num">{ordMatch[1]}</span>
-                <span className="bt-step-body">
-                  {renderInlineNodes(ordMatch[2], `olb-${bi}-${li}`)}
-                </span>
-              </div>
+              <p key={`p-${bi}-${li}`} className="bt-p">
+                {renderInlineNodes(line, `pb-${bi}-${li}`)}
+              </p>
             );
-            return;
-          }
+          });
 
-          const ulMatch = line.match(/^[-*•]\s+(.*)$/);
-          if (ulMatch) {
-            nodes.push(
-              <div key={`ul-${bi}-${li}`} className="bt-bullet-line">
-                <span className="bt-bullet-dot" aria-hidden="true">•</span>
-                <span className="bt-step-body">
-                  {renderInlineNodes(ulMatch[1], `ulb-${bi}-${li}`)}
-                </span>
-              </div>
-            );
-            return;
-          }
-
-          nodes.push(
-            <p key={`p-${bi}-${li}`} className="bt-p">
-              {renderInlineNodes(line, `pb-${bi}-${li}`)}
-            </p>
+          return (
+            <div key={`blk-${bi}`} className="bt-text-block">
+              {nodes}
+            </div>
           );
-        });
-
-        return (
-          <div key={`blk-${bi}`} className="bt-text-block">
-            {nodes}
-          </div>
-        );
-      })}
-    </div>
-  );
+        })}
+      </div>
+    );
+  }, [text, inline, className]);
 }
+
+export const BoardText = React.memo(BoardTextInner);

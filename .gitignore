@@ -4,4 +4,11 @@ dist/
 *.log
 coverage/
 *.tmp
+*.tmp.*
 *.bak
+.store.lock
+bili_auth.json
+bili_cookies.txt
+feishu.json
+.env
+.env.*

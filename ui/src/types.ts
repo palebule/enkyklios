@@ -10,7 +10,11 @@ export type {
   BoardNoteKind,
   BoardProblem,
   BoardStatus,
+  BoardVideoRef,
   BoardVisual,
+  ConceptMap,
+  ConceptRelation,
+  CoreConcept,
   DomainStats,
   EnergyPeriod,
   ErrorReason,
@@ -24,7 +28,13 @@ export type {
   MethodologyTemplate,
   MistakeRecord,
   NodeStatus,
+  NodeTier,
+  PracticeCue,
   PracticeDrill,
+  ProblemCoverageSummary,
+  ProblemMapItem,
+  ProblemSource,
+  ProblemStatus,
   ProfileProposal,
   QuizQuestion,
   ResearchCue,
@@ -39,6 +49,8 @@ export type {
   TrickCard,
   TrickKind,
   TrickStatus,
+  WarmupSuggestion,
+  WarmupTargetKind,
 } from '../../src/types.ts';
 
 export { ARCHETYPE_META, METHODOLOGY_PRESETS } from '../../src/types.ts';
@@ -50,6 +62,8 @@ export interface FullAppState {
   domainStats: import('../../src/types.ts').DomainStats | null;
   feishuStatus?: import('../../src/types.ts').FeishuStatus;
   timeCapsules?: import('../../src/types.ts').TimeCapsule[];
+  warmupSuggestions?: import('../../src/types.ts').WarmupSuggestion[];
+  bookkeepingHint?: string;
 }
 
 export type MainTab = 'roadmap' | 'practice' | 'profile';

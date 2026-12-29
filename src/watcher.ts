@@ -20,42 +20,100 @@ export interface DataWatchersHandle {
 export function startDataWatchers(
   store: StoreManager,
   dataDir: string,
-  options?: { debounceMs?: number }
+  options?: { debounceMs?: number; stabilityCheckMs?: number; maxStabilityPolls?: number }
 ): DataWatchersHandle {
   const debounceMs = options?.debounceMs ?? 250;
+  const stabilityCheckMs =
+    options?.stabilityCheckMs ?? Math.max(25, Math.min(150, Math.floor(debounceMs)));
+  const maxStabilityPolls = options?.maxStabilityPolls ?? 40;
   const watchers: fs.FSWatcher[] = [];
   const timers = new Map<string, NodeJS.Timeout>();
+  const lastObservedStats = new Map<string, { size: number; mtimeMs: number }>();
   const seenFiles = new Map<string, string>();
   let closed = false;
 
-  const scheduleFile = (fullPath: string, onReady: (absPath: string) => void) => {
+  const scheduleTimer = (fullPath: string, delayMs: number, fn: () => void) => {
     if (closed) return;
     const prev = timers.get(fullPath);
     if (prev) clearTimeout(prev);
 
     const timer = setTimeout(() => {
       timers.delete(fullPath);
-      if (closed) return;
-      try {
-        const st = fs.statSync(fullPath);
-        if (!st.isFile() || st.size <= 0) return;
-        const fingerprint = `${st.size}:${st.mtimeMs}`;
-        if (seenFiles.get(fullPath) === fingerprint) return;
-        seenFiles.set(fullPath, fingerprint);
-        if (seenFiles.size > 500) {
-          const oldest = seenFiles.keys().next().value;
-          if (oldest) seenFiles.delete(oldest);
-        }
-        onReady(fullPath);
-      } catch {
-        // File removed or still inaccessible; ignore safely.
-      }
-    }, debounceMs);
+      fn();
+    }, delayMs);
 
     if (typeof timer.unref === 'function') {
       timer.unref();
     }
     timers.set(fullPath, timer);
+  };
+
+  const pollFileStability = (
+    fullPath: string,
+    label: string,
+    onReady: (absPath: string) => void,
+    attempt: number
+  ) => {
+    if (closed) return;
+    try {
+      const st = fs.statSync(fullPath);
+      if (!st.isFile()) {
+        lastObservedStats.delete(fullPath);
+        seenFiles.delete(fullPath);
+        return;
+      }
+      if (st.size <= 0) {
+        lastObservedStats.delete(fullPath);
+        if (attempt + 1 < maxStabilityPolls) {
+          scheduleTimer(fullPath, stabilityCheckMs, () => {
+            pollFileStability(fullPath, label, onReady, attempt + 1);
+          });
+        } else {
+          process.stderr.write(
+            `[enkyklios:watcher:${label}] 文件稳定性检查超时，已跳过: path=${fullPath} size=${st.size} polls=${maxStabilityPolls}\n`
+          );
+        }
+        return;
+      }
+
+      const prevStat = lastObservedStats.get(fullPath);
+      if (!prevStat || prevStat.size !== st.size || prevStat.mtimeMs !== st.mtimeMs) {
+        lastObservedStats.set(fullPath, { size: st.size, mtimeMs: st.mtimeMs });
+        if (attempt + 1 < maxStabilityPolls) {
+          scheduleTimer(fullPath, stabilityCheckMs, () => {
+            pollFileStability(fullPath, label, onReady, attempt + 1);
+          });
+        } else {
+          lastObservedStats.delete(fullPath);
+          process.stderr.write(
+            `[enkyklios:watcher:${label}] 文件稳定性检查超时，已跳过: path=${fullPath} size=${st.size} polls=${maxStabilityPolls}\n`
+          );
+        }
+        return;
+      }
+
+      lastObservedStats.delete(fullPath);
+      const fingerprint = `${st.size}:${st.mtimeMs}`;
+      if (seenFiles.get(fullPath) === fingerprint) return;
+      seenFiles.set(fullPath, fingerprint);
+      if (seenFiles.size > 500) {
+        const oldest = seenFiles.keys().next().value;
+        if (oldest) seenFiles.delete(oldest);
+      }
+      onReady(fullPath);
+    } catch {
+      lastObservedStats.delete(fullPath);
+      seenFiles.delete(fullPath);
+      // File removed or still inaccessible; clear seen cache so recreation re-ingests.
+    }
+  };
+
+  const scheduleFile = (fullPath: string, label: string, onReady: (absPath: string) => void) => {
+    if (closed) return;
+    lastObservedStats.delete(fullPath);
+    scheduleTimer(fullPath, debounceMs, () => {
+      pollFileStability(fullPath, label, onReady, 0);
+    });
   };
 
   const watchDir = (dirPath: string, label: string, onReady: (absPath: string) => void) => {
@@ -66,7 +124,7 @@ export function startDataWatchers(
         const name = String(filename);
         if (!isCandidateImageName(name)) return;
         const fullPath = path.resolve(path.join(dirPath, name));
-        scheduleFile(fullPath, onReady);
+        scheduleFile(fullPath, label, onReady);
       });
       watcher.on('error', (err) => {
         process.stderr.write(`[enkyklios:watcher:${label}] ${String(err)}\n`);
@@ -104,6 +162,8 @@ export function startDataWatchers(
         clearTimeout(timer);
       }
       timers.clear();
+      lastObservedStats.clear();
+      seenFiles.clear();
       for (const watcher of watchers) {
         try {
           watcher.close();

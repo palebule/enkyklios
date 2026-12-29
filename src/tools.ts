@@ -1,5 +1,6 @@
 import type { StoreManager } from './store.ts';
-import { importBiliManual } from './bili-ingest.ts';
+import { parseBoardUpdateInput } from './store/bookkeeping.ts';
+import { importBiliManual, probeBiliRuntimeDeps } from './bili-ingest.ts';
 import {
   generateBiliQrCode,
   getBiliAuthStatus,
@@ -10,10 +11,14 @@ import type {
   Archetype,
   AttentionTrigger,
   BoardNoteKind,
+  BoardVideoRef,
   DifficultyKind,
   ErrorReason,
   LearnerProfile,
   NodeStatus,
+  NodeTier,
+  ProblemStatus,
+  StageKind,
   TrickCard,
   TrickKind,
   TrickStatus,
@@ -58,6 +63,20 @@ const ERROR_REASON_ENUM: ErrorReason[] = [
   '动作代偿',
 ];
 
+const VIDEO_REF_SCHEMA = {
+  type: 'object',
+  description: '可选：关联的 B 站原片空降定位（点击胶囊直接打开对应分 P 与时间戳）',
+  properties: {
+    bvid: { type: 'string' },
+    page: { type: 'number' },
+    startSec: { type: 'number' },
+    endSec: { type: 'number' },
+    title: { type: 'string' },
+    author: { type: 'string' },
+  },
+  required: ['bvid', 'startSec'],
+};
+
 const BOARD_UPDATE_SCHEMA = {
   type: 'object',
   description:
@@ -74,6 +93,7 @@ const BOARD_UPDATE_SCHEMA = {
           title: { type: 'string' },
           content: { type: 'string' },
           kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning', 'trick'] },
+          videoRef: VIDEO_REF_SCHEMA,
         },
         required: ['content'],
       },
@@ -85,6 +105,7 @@ const BOARD_UPDATE_SCHEMA = {
         title: { type: 'string' },
         content: { type: 'string' },
         kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning', 'trick'] },
+        videoRef: VIDEO_REF_SCHEMA,
       },
       required: ['content'],
     },
@@ -93,6 +114,7 @@ const BOARD_UPDATE_SCHEMA = {
       type: 'object',
       description: '当前正在讲解的题目卡片',
       properties: {
+        problemId: { type: 'string' },
         title: { type: 'string' },
         stem: { type: 'string' },
         constants: { type: 'array', items: { type: 'string' } },
@@ -115,36 +137,7 @@ const BOARD_UPDATE_SCHEMA = {
   },
 };
 
-type BoardUpdateArg = {
-  mainlineGoal?: string;
-  mainlineNodeId?: string;
-  notes?: Array<{
-    title?: string;
-    content: string;
-    kind?: BoardNoteKind;
-  }>;
-  addNote?: {
-    title?: string;
-    content: string;
-    kind?: BoardNoteKind;
-  };
-  clearNotes?: boolean;
-  activeProblem?: {
-    title: string;
-    stem: string;
-    constants?: string[];
-    currentStep?: string;
-  };
-  addVisual?: {
-    title: string;
-    imagePath: string;
-    caption?: string;
-  };
-  clearProblem?: boolean;
-  clearVisuals?: boolean;
-};
-
-// STRICTLY 4 model-visible tools + 21 app-only tools
+// STRICTLY 4 model-visible tools + 25 app-only tools
 export const TOOL_DEFINITIONS: ToolDef[] = [
   // ========================
   // 4 MODEL-VISIBLE TOOLS
@@ -181,7 +174,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'get_learning_context',
     title: '读取学习上下文',
     description:
-      '按需读取学习画像（含 focusProfile 与待确认建议）、最新注意力分与 4 档策略、断点快照 resumeSnapshot、当前领域破壁卡、路线图摘要与待复习薄弱点。开场或切换节点前先调用以对齐上下文，对齐后即可主动调用 open_enkyklios(boardUpdate=...) 同步侧边栏独立大黑板。严格防剧透：不返回测验标准答案与解析。',
+      '按需读取学习画像（含 focusProfile、sprintMode 极速专注模式及回复精简约束 sprintModeHint、待确认建议）、最新注意力分与 4 档策略、断点快照 resumeSnapshot、当前领域 conceptMap.oneLiner 与当前节点所属 parentConcept、破壁卡、路线图摘要、考点题库覆盖摘要 problemCoverage / 刷题提醒 practiceCue 与待复习薄弱点。开场或切换节点前先调用以对齐上下文，对齐后即可主动调用 open_enkyklios(boardUpdate=...) 同步侧边栏独立大黑板。严格防剧透：不返回测验标准答案与解析。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -197,23 +190,46 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'save_learning_plan',
     title: '保存学习规划',
     description:
-      '统一规划写入工具：按 kind 分发创建/切换领域（domain）、写入破壁卡+第一性原理+阶段路线图（decomposition）、批量写入测验题（quiz）、写入辅助训练卡（drill）、写入技巧/口诀卡（trick）。',
+      '统一规划写入工具：按 kind 分发创建/切换领域（domain，支持可选 conceptMap）、写入或更新「一句话主线 + 5–10 核心概念关系图谱」（concept_map）、写入破壁卡+第一性原理+阶段路线图（decomposition，节点支持 tier / parentConceptId）、批量写入测验题（quiz）、写入辅助训练卡（drill）、写入技巧/口诀卡（trick）、批量写入/合并考点题库覆盖清单（problem_map，按 conceptTag + title 去重，严禁含答案解析）。',
     inputSchema: {
       type: 'object',
       properties: {
         kind: {
           type: 'string',
-          enum: ['domain', 'decomposition', 'quiz', 'drill', 'trick'],
+          enum: ['domain', 'concept_map', 'decomposition', 'quiz', 'drill', 'trick', 'problem_map'],
           description: '写入类型',
         },
         domainId: { type: 'string', description: '可选：目标领域 ID，默认当前激活领域' },
+        items: {
+          type: 'array',
+          description: 'kind="problem_map" 时可直接传入考点题库列表（按 conceptTag + title 去重，严禁含标准答案/解析）',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              nodeId: { type: 'string' },
+              conceptTag: { type: 'string' },
+              title: { type: 'string' },
+              source: {
+                type: 'string',
+                enum: ['textbook', 'past_exam', 'homework', 'video', 'ai'],
+              },
+              prompt: { type: 'string' },
+              status: {
+                type: 'string',
+                enum: ['todo', 'in_progress', 'solved', 'needs_review'],
+              },
+            },
+            required: ['conceptTag', 'title'],
+          },
+        },
         payload: {
           type: 'object',
           description:
-            '结构化内容：domain={name,icon?,goal?,archetype,secondaryArchetypes?}; decomposition={barrierMap?,firstPrinciples?,nodes?,replaceNodes?}; quiz={questions:[{type,nodeId,question,options?,answer,explanation}]}; drill={drills:[{nodeId,title,targetSkill,steps,setsOrDuration,regression,progression,selfCheckRubric}]}; trick={tricks:[{nodeId?,kind?,title,oneLiner,detail?,boundary?,source?,pinned?}]}',
+            '结构化内容：domain={name,icon?,goal?,archetype,secondaryArchetypes?,conceptMap?}; concept_map={oneLiner,coreConcepts:[{id,name,summary,relations?:[{to,label}]}]}; decomposition={conceptMap?,barrierMap?,firstPrinciples?,nodes?:[{...,tier?:"core"|"derived",parentConceptId?}],replaceNodes?}; quiz={questions:[{type,nodeId,question,options?,answer,explanation}]}; drill={drills:[{nodeId,title,targetSkill,steps,setsOrDuration,regression,progression,selfCheckRubric}]}; trick={tricks:[{nodeId?,kind?,title,oneLiner,detail?,boundary?,source?,pinned?}]}; problem_map={items:[{id?,nodeId?,conceptTag,title,source?,prompt,status?}]}',
         },
       },
-      required: ['kind', 'payload'],
+      required: ['kind'],
       additionalProperties: false,
     },
   },
@@ -228,16 +244,40 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
         domainId: { type: 'string', description: '可选：目标领域 ID，默认当前激活领域' },
         nodeUpdates: {
           type: 'array',
-          description: '可选：批量更新节点掌握度/状态/笔记',
+          description: '可选：批量更新节点掌握度/状态/笔记（nodeId 未命中时可按 title 模糊匹配；autoCreateIfMissing=true 时自动创建新节点并切换为当前活跃节点）',
           items: {
             type: 'object',
             properties: {
-              nodeId: { type: 'string' },
+              nodeId: { type: 'string', description: '目标节点 ID（不存在时可配合 title 模糊匹配或 autoCreateIfMissing 自动创建）' },
+              title: { type: 'string', description: '可选：节点标题，用于 nodeId 未命中时模糊匹配或新建节点' },
+              phase: { type: 'number', description: '可选：新建节点所属阶段（默认延续当前最大阶段）' },
+              stageKind: {
+                type: 'string',
+                enum: ['intuition', 'model', 'principle', 'formal', 'edge-case', 'drill'],
+                description: '可选：新建节点阶段类型（默认 formal）',
+              },
+              tier: {
+                type: 'string',
+                enum: ['core', 'derived'],
+                description: '可选：节点层级（core=主干核心 / derived=衍生细碎知识点）',
+              },
+              parentConceptId: {
+                type: 'string',
+                description: '可选：该节点归属的 conceptMap 核心概念 ID',
+              },
+              difficultyKind: {
+                type: 'string',
+                enum: ['easy-once-seen', 'core-hard'],
+                description: '可选：新建节点难度类型（默认 core-hard）',
+              },
+              autoCreateIfMissing: {
+                type: 'boolean',
+                description: '可选：当 nodeId 与 title 均未匹配到已有节点时，自动创建新节点并切换为当前活跃节点',
+              },
               masteryLevel: { type: 'number', minimum: 0, maximum: 5 },
               status: { type: 'string', enum: ['todo', 'learning', 'mastered', 'needs-review'] },
               notes: { type: 'string' },
             },
-            required: ['nodeId'],
           },
         },
         session: {
@@ -301,8 +341,28 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
               boundary: { type: 'string' },
               source: { type: 'string' },
               pinned: { type: 'boolean' },
+              videoRef: VIDEO_REF_SCHEMA,
             },
             required: ['title', 'oneLiner'],
+          },
+        },
+        problemUpdates: {
+          type: 'array',
+          description: '可选：批量更新考点题库做题状态与错因（isCorrect=true 自动标 solved；isCorrect=false 或传 errorReason 自动标 needs_review）',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '考点题库条目 ID' },
+              title: { type: 'string', description: '可选：id 未命中时按标题精确匹配' },
+              status: {
+                type: 'string',
+                enum: ['todo', 'in_progress', 'solved', 'needs_review'],
+              },
+              isCorrect: { type: 'boolean', description: '可选：做对自动标 solved，做错自动标 needs_review' },
+              errorReason: { type: 'string', description: '可选：错因记录' },
+              incrementAttempts: { type: 'boolean', description: '可选：是否累加尝试次数' },
+            },
+            required: ['id'],
           },
         },
         initialOnboarding: {
@@ -315,12 +375,21 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
   },
 
   // ========================
-  // 21 APP-ONLY TOOLS (0 conversation token cost)
+  // 26 APP-ONLY TOOLS (0 conversation token cost)
   // ========================
   {
     name: 'app_get_state',
     description: 'UI 专用：拉取完整最新 AppStore 与衍生统计指标。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        historySnapshotId: {
+          type: 'string',
+          description: '可选：当前查看的历史板书快照 ID，仅按需加载该页图示的 base64 数据',
+        },
+      },
+      additionalProperties: false,
+    },
     _meta: APP_ONLY_META,
   },
   {
@@ -344,7 +413,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
   },
   {
     name: 'app_save_profile',
-    description: 'UI 专用：实时保存学习画像偏好参数。',
+    description: 'UI 专用：实时保存学习画像偏好参数（含 sprintMode 极速专注模式开关）。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -613,6 +682,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
         source: { type: 'string' },
         pinned: { type: 'boolean' },
         status: { type: 'string', enum: ['saved', 'draft'] },
+        videoRef: VIDEO_REF_SCHEMA,
       },
       additionalProperties: false,
     },
@@ -676,6 +746,65 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'app_problem_map',
+    description: 'UI 专用：管理考点题库覆盖清单（载入大黑板 activeProblem、更新状态或删除条目）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['load_to_board', 'update_status', 'delete'] },
+        domainId: { type: 'string' },
+        problemId: { type: 'string' },
+        status: { type: 'string', enum: ['todo', 'in_progress', 'solved', 'needs_review'] },
+        errorReason: { type: 'string' },
+      },
+      required: ['action', 'problemId'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_snooze_warmup',
+    description: 'UI 专用：静默顺延无债感热身推荐项（默认 +2 天，不改掌握度/状态/间隔）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        domainId: { type: 'string' },
+        targets: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              targetKind: { type: 'string', enum: ['problem', 'node'] },
+              targetId: { type: 'string' },
+            },
+            required: ['targetKind', 'targetId'],
+          },
+        },
+        snoozeDays: { type: 'number', minimum: 1, maximum: 30 },
+      },
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_update_board_note',
+    description: 'UI 专用：手动新增、编辑或删除当前大黑板上的单条板书（支持 concept/formula/step/warning/trick）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'update', 'delete'] },
+        domainId: { type: 'string' },
+        noteId: { type: 'string' },
+        title: { type: 'string' },
+        content: { type: 'string' },
+        kind: { type: 'string', enum: ['concept', 'formula', 'step', 'warning', 'trick'] },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 function okResult(text: string, structuredContent?: Record<string, unknown>) {
@@ -711,27 +840,37 @@ export async function handleToolCall(
             store.switchOrCreateDomain({ action: 'switch', domainId: requestedDomainId });
           }
         }
-        const boardUpdate = args.boardUpdate as BoardUpdateArg | undefined;
+        const parsedBoard = parseBoardUpdateInput(args.boardUpdate);
         let boardUpdated = false;
-        if (boardUpdate && typeof boardUpdate === 'object') {
+        const warnings = [...parsedBoard.warnings];
+        if (parsedBoard.value) {
           const res = store.commitLearningUpdate({
             domainId: requestedDomainId,
-            boardUpdate,
+            boardUpdate: parsedBoard.value,
           });
           boardUpdated = Boolean(res.boardUpdated);
+          if (Array.isArray(res.warnings)) {
+            for (const w of res.warnings) {
+              if (typeof w === 'string' && !warnings.includes(w)) {
+                warnings.push(w);
+              }
+            }
+          }
         }
         const state = store.getFullState();
         const active = state.store.domains.find((d) => d.id === state.activeDomainId) ?? null;
         const actionPrefix = boardUpdated
           ? '已写入板书并唤起/刷新 Enkyklios 随堂白板'
           : '已打开 Enkyklios 随堂白板';
+        const warningSuffix = warnings.length > 0 ? `（提醒：${warnings.join('；')}）` : '';
         const summaryText = active
-          ? `${actionPrefix}（当前领域：${active.icon} ${active.name}，掌握度 ${state.domainStats?.masteryPercent ?? 0}%，板书 ${active.teachingBoard?.notes?.length ?? 0} 条，图示 ${active.teachingBoard?.visuals?.length ?? 0} 张，最新注意力 ${state.globalStats.latestAttention?.score ?? '-'}/10，待确认建议 ${state.globalStats.pendingProposalsCount} 条）。`
-          : `${actionPrefix}（当前为空状态，可在面板点击「开始学一门新东西」或「加载示例先看看」）。`;
+          ? `${actionPrefix}（当前领域：${active.icon} ${active.name}，掌握度 ${state.domainStats?.masteryPercent ?? 0}%，板书 ${active.teachingBoard?.notes?.length ?? 0} 条，图示 ${active.teachingBoard?.visuals?.length ?? 0} 张，最新注意力 ${state.globalStats.latestAttention?.score ?? '-'}/10，待确认建议 ${state.globalStats.pendingProposalsCount} 条）。${warningSuffix}`
+          : `${actionPrefix}（当前为空状态，可在面板点击「开始学一门新东西」或「加载示例先看看」）。${warningSuffix}`;
         return okResult(summaryText, {
           initialTab: tab,
           activeDomainId: state.activeDomainId,
           boardUpdated,
+          ...(warnings.length > 0 ? { warnings } : {}),
           summary: {
             domainName: active?.name ?? null,
             masteryPercent: state.domainStats?.masteryPercent ?? 0,
@@ -744,26 +883,48 @@ export async function handleToolCall(
       }
 
       case 'get_learning_context': {
-        const ctx = store.buildModelContext(
-          typeof args.domainId === 'string' ? args.domainId : undefined,
-          {
-            includeBarrierMap: args.includeBarrierMap !== false,
-            includeRoadmap: args.includeRoadmap !== false,
-            includeQuizMeta: args.includeQuizMeta !== false,
+        const requestedDomainId = typeof args.domainId === 'string' ? args.domainId : undefined;
+        const ctxOptions = {
+          includeBarrierMap: args.includeBarrierMap !== false,
+          includeRoadmap: args.includeRoadmap !== false,
+          includeQuizMeta: args.includeQuizMeta !== false,
+        };
+        let ctx = store.buildModelContext(requestedDomainId, ctxOptions);
+        const activeDomain = ctx.activeDomain as { id?: string } | null;
+        const boardStatus = ctx.boardStatus as { state?: string } | undefined;
+        if (
+          process.env.ENKYKLIOS_DISABLE_AUTO_SYNC !== '1' &&
+          activeDomain?.id &&
+          (boardStatus?.state === 'empty' || boardStatus?.state === 'stale')
+        ) {
+          const syncRes = store.syncActiveNodeToBoard(activeDomain.id);
+          if (syncRes.synced) {
+            ctx = store.buildModelContext(activeDomain.id, ctxOptions);
           }
-        );
+        }
         return okResult(JSON.stringify(ctx, null, 2), ctx);
       }
 
       case 'save_learning_plan': {
-        const kind = args.kind as 'domain' | 'decomposition' | 'quiz' | 'drill' | 'trick';
-        if (!['domain', 'decomposition', 'quiz', 'drill', 'trick'].includes(kind)) {
+        const kind = args.kind as
+          | 'domain'
+          | 'concept_map'
+          | 'decomposition'
+          | 'quiz'
+          | 'drill'
+          | 'trick'
+          | 'problem_map';
+        if (!['domain', 'concept_map', 'decomposition', 'quiz', 'drill', 'trick', 'problem_map'].includes(kind)) {
           return errResult(`不支持的 kind: ${String(args.kind)}`);
         }
         const payload = (args.payload ?? {}) as Record<string, unknown>;
+        const items = Array.isArray(args.items)
+          ? (args.items as Array<Record<string, unknown>>)
+          : undefined;
         const res = store.saveLearningPlan({
           kind,
           domainId: typeof args.domainId === 'string' ? args.domainId : undefined,
+          items,
           payload,
         });
         return okResult(
@@ -773,10 +934,18 @@ export async function handleToolCall(
       }
 
       case 'commit_learning_update': {
+        const parsedBoard = parseBoardUpdateInput(args.boardUpdate);
         const res = store.commitLearningUpdate({
           domainId: typeof args.domainId === 'string' ? args.domainId : undefined,
           nodeUpdates: args.nodeUpdates as Array<{
-            nodeId: string;
+            nodeId?: string;
+            title?: string;
+            phase?: number;
+            stageKind?: StageKind;
+            tier?: NodeTier;
+            parentConceptId?: string;
+            difficultyKind?: DifficultyKind;
+            autoCreateIfMissing?: boolean;
             masteryLevel?: number;
             status?: NodeStatus;
             notes?: string;
@@ -808,16 +977,39 @@ export async function handleToolCall(
             reason: string;
             evidence: string;
           },
-          boardUpdate: args.boardUpdate as BoardUpdateArg | undefined,
+          boardUpdate: parsedBoard.value,
           trickAdditions: args.trickAdditions as Array<Partial<TrickCard>> | undefined,
+          problemUpdates: args.problemUpdates as
+            | Array<{
+                id: string;
+                title?: string;
+                status?: ProblemStatus;
+                isCorrect?: boolean;
+                errorReason?: string;
+                incrementAttempts?: boolean;
+              }>
+            | undefined,
           initialOnboarding: args.initialOnboarding as Partial<LearnerProfile>,
         });
+        if (parsedBoard.warnings.length > 0) {
+          const existingWarnings = Array.isArray(res.warnings) ? (res.warnings as string[]) : [];
+          for (const w of parsedBoard.warnings) {
+            if (!existingWarnings.includes(w)) {
+              existingWarnings.push(w);
+            }
+          }
+          res.warnings = existingWarnings;
+        }
         return okResult(`学习进度已落库：${JSON.stringify(res)}`, res);
       }
 
       // ===== APP-ONLY =====
       case 'app_get_state': {
-        const state = store.getFullState();
+        const historySnapshotId =
+          typeof args.historySnapshotId === 'string' && args.historySnapshotId.trim().length > 0
+            ? args.historySnapshotId.trim()
+            : undefined;
+        const state = store.getFullState(new Date(), { historySnapshotId });
         return okResult('state loaded', state as unknown as Record<string, unknown>);
       }
 
@@ -1035,6 +1227,7 @@ export async function handleToolCall(
           source: typeof args.source === 'string' ? args.source : undefined,
           pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
           status: args.status as TrickStatus | undefined,
+          videoRef: args.videoRef as BoardVideoRef | undefined,
         });
         return okResult(res.created ? 'trick created' : 'trick updated', {
           ...res,
@@ -1107,8 +1300,10 @@ export async function handleToolCall(
         const action = String(args.action ?? '');
         if (action === 'status') {
           const auth = getBiliAuthStatus(store.dataDir);
+          const deps = await probeBiliRuntimeDeps();
           return okResult(auth.loggedIn ? `bili logged in as ${auth.uname || 'user'}` : 'bili logged out', {
             auth,
+            deps,
           });
         }
         if (action === 'qr_start') {
@@ -1118,14 +1313,94 @@ export async function handleToolCall(
         if (action === 'qr_poll') {
           const qrcodeKey = typeof args.qrcodeKey === 'string' ? args.qrcodeKey : '';
           const poll = await pollBiliQrCode(store.dataDir, qrcodeKey);
-          return okResult(`bili qr ${poll.status}: ${poll.message}`, { ...poll });
+          const deps = poll.status === 'confirmed' ? await probeBiliRuntimeDeps() : undefined;
+          return okResult(`bili qr ${poll.status}: ${poll.message}`, {
+            ...poll,
+            ...(deps ? { deps } : {}),
+          });
         }
         if (action === 'logout') {
           logoutBili(store.dataDir);
           const auth = getBiliAuthStatus(store.dataDir);
-          return okResult('bili logged out', { auth });
+          const deps = await probeBiliRuntimeDeps();
+          return okResult('bili logged out', { auth, deps });
         }
         return errResult(`未知 B 站登录操作: ${action}`);
+      }
+
+      case 'app_problem_map': {
+        const action = String(args.action ?? '');
+        const domainId = typeof args.domainId === 'string' ? args.domainId : undefined;
+        const problemId = String(args.problemId ?? '');
+        if (!problemId) {
+          return errResult('缺少 problemId');
+        }
+        if (action === 'load_to_board') {
+          const res = store.loadProblemToBoard({ domainId, problemId });
+          return okResult('problem loaded to board', {
+            ...res,
+            state: store.getFullState(),
+          });
+        }
+        if (action === 'update_status') {
+          const status = args.status as ProblemStatus;
+          const res = store.updateProblemStatus({
+            domainId,
+            problemId,
+            status,
+            errorReason: typeof args.errorReason === 'string' ? args.errorReason : undefined,
+          });
+          return okResult('problem status updated', {
+            ...res,
+            state: store.getFullState(),
+          });
+        }
+        if (action === 'delete') {
+          const res = store.deleteProblemMapItem({ domainId, problemId });
+          return okResult(res.deleted ? 'problem deleted' : 'problem not found', {
+            ...res,
+            state: store.getFullState(),
+          });
+        }
+        return errResult(`未知考点题库操作: ${action}`);
+      }
+
+      case 'app_snooze_warmup': {
+        const rawTargets = Array.isArray(args.targets) ? args.targets : undefined;
+        const targets = rawTargets
+          ? rawTargets
+              .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+              .map((t) => ({
+                targetKind: t.targetKind === 'node' ? ('node' as const) : ('problem' as const),
+                targetId: typeof t.targetId === 'string' ? t.targetId : '',
+              }))
+              .filter((t) => t.targetId.trim().length > 0)
+          : undefined;
+        const res = store.snoozeWarmup({
+          domainId: typeof args.domainId === 'string' ? args.domainId : undefined,
+          targets,
+          snoozeDays: typeof args.snoozeDays === 'number' ? args.snoozeDays : undefined,
+        });
+        return okResult('warmup snoozed', {
+          ...res,
+          state: store.getFullState(),
+        });
+      }
+
+      case 'app_update_board_note': {
+        const action = args.action as 'add' | 'update' | 'delete';
+        const res = store.updateBoardNote({
+          action,
+          domainId: typeof args.domainId === 'string' ? args.domainId : undefined,
+          noteId: typeof args.noteId === 'string' ? args.noteId : undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          content: typeof args.content === 'string' ? args.content : undefined,
+          kind: args.kind as BoardNoteKind | undefined,
+        });
+        return okResult(`board note ${res.action}`, {
+          ...res,
+          state: store.getFullState(),
+        });
       }
 
       default:

@@ -8,6 +8,13 @@
   - 依据 `get_learning_context` 返回的 `boardStatus` 决策：`state === 'empty'` 或 `'stale'` 时主动调用 `open_enkyklios(boardUpdate=...)` 更新板书；`pendingInboxCount > 0` 时优先查看飞书收件箱新图并复述审题。
   - 数理化曲线直接用 Python `matplotlib` 保存 PNG 至 `~/.gemini/antigravity/plugin_data/enkyklios/visuals/`（MCP Server 自动监听贴上大黑板，飞书照片落地 `inbox/images/` 也会自动入板，覆盖/清空板书自动归档，无需重复手动操作）。
 - 遇到前沿技术或小众工具时，可用 `search_web` 查权威教程并做「破壁转译」（人话类比 + 去黑话 + 标注来源）。
-- **教研员模式**：`researchCue.shouldSearch === true` 或卡壳/请求时，用 `search_web` 搜名师直觉类比、口诀与翻车点，验算边界后以 `kind="trick"` 上板，按「3秒人话 → 口诀 → 黑板推导 → 1题验证」分步讲。若上下文含 biliDigest，优先据此提炼口诀上板。
+- **教研员模式**：`researchCue.shouldSearch === true` 或卡壳/请求时，优先从 B 站查名师口诀与教学方法，验算边界后以 `kind="trick"` 上板，按「3秒人话 → 口诀 → 黑板推导 → 1题验证」分步讲。若上下文含 `biliDigest`，优先据此提炼口诀上板。
+  - 0→1 新概念破冰命中高赞科普/名师片段时，在大黑板 `notes` 附上 `videoRef`（`{ bvid, page?, startSec, endSec?, title?, author? }`）空降原片。
+  - 用户追问「第 X 分 Y 秒没听懂」时，用 `dist/bili-cli.mjs around <bvid> <mm:ss>` 拉取前后 90 秒原话，严格顺着原视频比喻与逻辑继续解释，不另起炉灶。
+- **插件工具隔离（硬性）**：在 Enkyklios 学习场景中抓取/读取 B 站视频与字幕时，**只能**使用 Enkyklios 自带的 `biliDigest`、`src/bili-ingest.ts`、`src/bili-wbi.ts` 或 `yt-dlp --cookies ~/.gemini/antigravity/plugin_data/enkyklios/bili_cookies.txt`；**严禁**调用其他插件（如 `agy-hakimipara_onebot`）的 `bili_read_video` / `bili_search_videos`。
+  - 独立 CLI：`node ~/.gemini/config/plugins/enkyklios/dist/bili-cli.mjs search "<关键词>" [--limit 5] | fetch <bvid> [--p 1] [--range 00:00-08:00] | around <bvid> <mm:ss|sec> [--p 1] [--radius 90]`
 - 已有 `activeNodeTricks` 直接复用不重复搜网；用户认可的新口诀/类比用 `commit_learning_update(trickAdditions=...)` 或 `save_learning_plan(kind="trick")` 沉淀。
-- **禁止**静默修改已建档的核心画像参数（含 `focusBlockMinutes`）；用户表达学习习惯偏好时，向 `profileProposal` 提交 `pending` 建议。结束或切换领域前调用 `commit_learning_update` 落库进度、复盘、注意力样本与断点。
+- **无债感顺手热身**：若 `get_learning_context` 返回非空 `warmupSuggestions`，仅在开场自然轻提 1 句邀请（最多 1–2 题，绝不提「逾期/欠账/累积 N 题」）；用户跳过或想直奔主线时立即尊重跳过。
+- **考点题库覆盖（Problem Coverage Map）**：用户发来教材习题、划重点、真题或作业照片时，用 `save_learning_plan(kind="problem_map", items=[...])` 批量去重入库（严禁存答案/解析）；每讲完 1 道例题必须通过 `commit_learning_update(problemUpdates=...)` 标 `solved` 或 `needs_review` 并记录错因（在 `activeProblem.currentStep` 明确区分未完成/已完成）；若 `get_learning_context` 返回 `practiceCue.shouldPractice === true`，立刻切入做题验证，不再空讲概念。
+- **禁止**静默修改已建档的核心画像参数（含 `focusBlockMinutes`）；用户表达学习习惯偏好时，向 `profileProposal` 提交 `pending` 建议。结束或切换领域前必落库 `nodeUpdates`、`problemUpdates`、`session`、注意力样本与最新 `resumeSnapshot`（避免留存旧领域过时断点）。
+- 当 `get_learning_context` 返回 `sprintMode === true` 时，严格遵守 `sprintModeHint`（每轮回复 2–3 句以内，只抛 1 个小步启发问题）。

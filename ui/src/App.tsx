@@ -8,138 +8,51 @@ import type {
   BiliDigest,
   BoardNote,
   BoardNoteKind,
+  BoardVideoRef,
   FullAppState,
-  NodeStatus,
+  ProblemMapItem,
+  ProblemStatus,
   RoadmapNode,
   TeachingBoardSnapshot,
   TrickCard,
-  TrickKind,
+  WarmupSuggestion,
 } from './types.ts';
 import 'katex/dist/katex.min.css';
 import { BoardText } from './BoardText.tsx';
+import { ConceptMapGraph } from './ConceptMapGraph.tsx';
+import {
+  ChalkboardView,
+  type BiliAuthState,
+  type BiliDepsState,
+  type BiliQrState,
+  type LightboxImage,
+} from './components/ChalkboardView.tsx';
+import { TrickHint } from './components/TrickHint.tsx';
+import { WarmupReviewCard } from './components/WarmupReviewCard.tsx';
+import {
+  buildBiliJumpUrl,
+  computeStateHash,
+  extractStructured,
+  formatShortTime,
+  formatVideoTimestamp,
+  noteKindLabel,
+  problemSourceLabel,
+  problemStatusLabel,
+  scoreColorClass,
+  statusDotClass,
+} from './utils/app-helpers.ts';
 import mascotAvatar from './assets/mascot-avatar.webp';
 import mascotMini from './assets/mascot-mini.webp';
 
-function extractStructured<T>(result: unknown): T | null {
-  if (!result || typeof result !== 'object') return null;
-  const r = result as {
-    structuredContent?: unknown;
-    content?: Array<{ type?: string; text?: string }>;
-  };
-  if (r.structuredContent && typeof r.structuredContent === 'object') {
-    return r.structuredContent as T;
-  }
-  const text = r.content?.[0]?.text;
-  if (typeof text === 'string') {
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function scoreColorClass(score: number): string {
-  if (score >= 8) return 'score-peak';
-  if (score >= 5) return 'score-steady';
-  if (score >= 3) return 'score-dip';
-  return 'score-depleted';
-}
-
-function statusDotClass(status: NodeStatus): string {
-  switch (status) {
-    case 'mastered':
-      return 'dot-mastered';
-    case 'learning':
-      return 'dot-learning';
-    case 'needs-review':
-      return 'dot-review';
-    default:
-      return 'dot-todo';
-  }
-}
-
-function formatShortTime(iso: string): string {
-  try {
-    const d = new Date(iso);
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return `${hh}:${mm}`;
-  } catch {
-    return '';
-  }
-}
-
-function formatHistoryTime(iso: string): string {
-  try {
-    const d = new Date(iso);
-    const mo = String(d.getMonth() + 1).padStart(2, '0');
-    const da = String(d.getDate()).padStart(2, '0');
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return `${mo}-${da} ${hh}:${mm}`;
-  } catch {
-    return '';
-  }
-}
-
-function noteKindLabel(kind?: BoardNoteKind): string {
-  switch (kind) {
-    case 'formula':
-      return '公式';
-    case 'step':
-      return '步骤';
-    case 'warning':
-      return '易错';
-    case 'trick':
-      return '口诀';
-    default:
-      return '要点';
-  }
-}
-
-function trickKindLabel(kind: TrickKind): string {
-  switch (kind) {
-    case 'analogy':
-      return '类比';
-    case 'shortcut':
-      return '技巧';
-    case 'pitfall':
-      return '避坑';
-    default:
-      return '口诀';
-  }
-}
-
-function TrickHint({ tricks }: { tricks: TrickCard[] }) {
-  if (tricks.length === 0) return null;
-  return (
-    <details className="trick-hint">
-      <summary className="trick-hint-toggle">
-        <span>💡 看看我的口诀提示</span>
-        <span className="trick-hint-count">{tricks.length}</span>
-      </summary>
-      <div className="trick-hint-body">
-        {tricks.map((t) => (
-          <div key={t.id} className="trick-hint-item">
-            <div className="trick-hint-item-head">
-              <span className="trick-hint-kind">{trickKindLabel(t.kind)}</span>
-              <span className="trick-hint-title">{t.title}</span>
-            </div>
-            <BoardText text={t.oneLiner} className="trick-hint-oneliner" />
-            {t.boundary?.trim() && (
-              <div className="trick-hint-boundary">
-                <strong>适用边界：</strong>
-                <BoardText text={t.boundary} inline />
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-    </details>
-  );
-}
+const SHORT_ANSWER_SELF_SCORES = [0, 1, 2, 3, 4, 5] as const;
+const SHORT_ANSWER_SCORE_LABELS: Record<number, string> = {
+  0: '完全不会',
+  1: '没把握',
+  2: '偏模糊',
+  3: '模糊',
+  4: '较熟练',
+  5: '完全掌握',
+};
 
 export function AppRoot() {
   const appRef = useRef<App | null>(null);
@@ -150,29 +63,38 @@ export function AppRoot() {
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const lastStateHashRef = useRef<string>('');
+  const toastTimerRef = useRef<number | null>(null);
+  const stateReqSeqRef = useRef<number>(0);
+  const pollInFlightRef = useRef<boolean>(false);
+  const inFlightMutateCountRef = useRef<number>(0);
 
   const [activePage, setActivePage] = useState<'board' | 'workspace'>('board');
   const [viewingHistoryId, setViewingHistoryId] = useState<string | null>(null);
+  const stateRef = useRef<FullAppState | null>(null);
+  stateRef.current = state;
+  const viewingHistoryIdRef = useRef<string | null>(null);
+  viewingHistoryIdRef.current = viewingHistoryId;
+  const [isEditingBoardNote, setIsEditingBoardNote] = useState(false);
+  const isEditingBoardNoteRef = useRef(false);
+  isEditingBoardNoteRef.current = isEditingBoardNote;
+  const prevEditingBoardNoteRef = useRef(false);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [showTrickDrawer, setShowTrickDrawer] = useState(false);
   const [showBiliDrawer, setShowBiliDrawer] = useState(false);
+  const [showConceptMap, setShowConceptMap] = useState(false);
+  const [selectedConceptId, setSelectedConceptId] = useState<string | null>(null);
   const [trickScope, setTrickScope] = useState<'node' | 'all'>('all');
+  const [problemFilter, setProblemFilter] = useState<'all' | 'todo' | 'needs_review' | 'solved'>(
+    'all'
+  );
   const [biliInput, setBiliInput] = useState('');
   const [biliRange, setBiliRange] = useState('');
   const [biliImporting, setBiliImporting] = useState(false);
+  const [biliImportError, setBiliImportError] = useState<string | null>(null);
   const [lastImportedBili, setLastImportedBili] = useState<BiliDigest | null>(null);
-  const [biliAuth, setBiliAuth] = useState<{
-    loggedIn: boolean;
-    uname?: string;
-    mid?: number;
-    savedAt?: string;
-  }>({ loggedIn: false });
-  const [biliQr, setBiliQr] = useState<{
-    qrcodeKey: string;
-    qrDataUrl: string;
-    status: 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error';
-    message: string;
-  } | null>(null);
+  const [biliAuth, setBiliAuth] = useState<BiliAuthState>({ loggedIn: false });
+  const [biliDeps, setBiliDeps] = useState<BiliDepsState | null>(null);
+  const [biliQr, setBiliQr] = useState<BiliQrState | null>(null);
   const [biliAuthLoading, setBiliAuthLoading] = useState(false);
   const [biliAuthError, setBiliAuthError] = useState<string | null>(null);
 
@@ -187,10 +109,9 @@ export function AppRoot() {
   const [recMinutes, setRecMinutes] = useState('20');
   const [confirmReset, setConfirmReset] = useState(false);
   const [shortAnswerDrafts, setShortAnswerDrafts] = useState<Record<string, string>>({});
+  const [shortAnswerScores, setShortAnswerScores] = useState<Record<string, number>>({});
 
-  const [lightbox, setLightbox] = useState<{ src: string; title: string; caption?: string } | null>(
-    null
-  );
+  const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
   const [boardSurface, setBoardSurface] = useState<'chalkboard' | 'paper'>(() => {
     try {
       return localStorage.getItem('enkyklios.boardSurface') === 'paper' ? 'paper' : 'chalkboard';
@@ -212,8 +133,12 @@ export function AppRoot() {
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => {
-      setToast((prev) => (prev === msg ? null : prev));
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
     }, 2400);
   }, []);
 
@@ -233,55 +158,66 @@ export function AppRoot() {
     []
   );
 
-  const refreshState = useCallback(async (silent = false) => {
-    try {
-      const next = await callTool<FullAppState>('app_get_state', {});
-      const active = next.store.domains.find((d) => d.id === next.activeDomainId);
-      const tricks = active?.tricks ?? [];
-      const latestTrickUpdatedAt = tricks.reduce<string | null>((latest, t) => {
-        if (!t.updatedAt) return latest;
-        if (!latest || t.updatedAt > latest) return t.updatedAt;
-        return latest;
-      }, null);
-      const hash = JSON.stringify({
-        activeDomainId: next.activeDomainId,
-        board: active?.teachingBoard ?? null,
-        historyCount: active?.boardHistory?.length ?? 0,
-        historyTop: active?.boardHistory?.[0]?.id ?? null,
-        tricksCount: tricks.length,
-        latestTrickUpdatedAt,
-        quizzesCount: active?.quizzes.length ?? 0,
-        quizAttemptsCount: (active?.quizzes ?? []).reduce(
-          (sum, q) => sum + q.userAttempts.length,
-          0
-        ),
-        mistakesCount: active?.mistakes.length ?? 0,
-        mastery: next.domainStats?.masteryPercent ?? 0,
-        att: next.globalStats.latestAttention?.id ?? null,
-        snap: next.store.resumeSnapshot?.savedAt ?? null,
-        inbox: next.feishuStatus?.itemCount ?? 0,
-        inboxTop: next.feishuStatus?.recentItems[0]?.id ?? null,
-        props: next.globalStats.pendingProposalsCount,
-      });
-      if (!silent || hash !== lastStateHashRef.current) {
-        lastStateHashRef.current = hash;
-        setState(next);
+  const refreshState = useCallback(
+    async (silent = false, historySnapshotIdOverride?: string | null) => {
+      if (
+        silent &&
+        (pollInFlightRef.current || inFlightMutateCountRef.current > 0 || isEditingBoardNoteRef.current)
+      ) {
+        return;
       }
-      if (!silent) setError(null);
-    } catch (err) {
-      if (!silent) setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [callTool]);
+      const reqSeq = ++stateReqSeqRef.current;
+      if (silent) pollInFlightRef.current = true;
+      const targetHistoryId =
+        historySnapshotIdOverride !== undefined
+          ? historySnapshotIdOverride
+          : viewingHistoryIdRef.current;
+      try {
+        const next = await callTool<FullAppState>(
+          'app_get_state',
+          targetHistoryId ? { historySnapshotId: targetHistoryId } : {}
+        );
+        if (
+          reqSeq !== stateReqSeqRef.current ||
+          (silent && (inFlightMutateCountRef.current > 0 || isEditingBoardNoteRef.current))
+        ) {
+          return;
+        }
+        const hash = computeStateHash(next, viewingHistoryIdRef.current);
+        if (!silent || hash !== lastStateHashRef.current) {
+          lastStateHashRef.current = hash;
+          setState(next);
+        }
+        if (!silent) setError(null);
+      } catch (err) {
+        if (!silent && reqSeq === stateReqSeqRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (silent) pollInFlightRef.current = false;
+      }
+    },
+    [callTool]
+  );
 
   // Auto-sync live teaching board & mobile inbox every 2.5s while visible
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || isEditingBoardNote) return;
     const timer = window.setInterval(() => {
-      if (busy || document.visibilityState !== 'visible') return;
+      if (busy || isEditingBoardNoteRef.current || document.visibilityState !== 'visible') return;
       void refreshState(true);
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [connected, busy, refreshState]);
+  }, [connected, busy, isEditingBoardNote, refreshState]);
+
+  // Immediately run one silent sync when exiting board-note editing
+  useEffect(() => {
+    const wasEditing = prevEditingBoardNoteRef.current;
+    prevEditingBoardNoteRef.current = isEditingBoardNote;
+    if (wasEditing && !isEditingBoardNote && connected) {
+      void refreshState(true);
+    }
+  }, [isEditingBoardNote, connected, refreshState]);
 
   useEffect(() => {
     let disposed = false;
@@ -320,10 +256,14 @@ export function AppRoot() {
         applyHostCtx(app.getHostContext());
         setCanMessage(Boolean(app.getHostCapabilities()?.message));
         setConnected(true);
+        const initSeq = ++stateReqSeqRef.current;
         const initial = await app.callServerTool({ name: 'app_get_state', arguments: {} });
-        if (!disposed) {
+        if (!disposed && initSeq === stateReqSeqRef.current) {
           const parsed = extractStructured<FullAppState>(initial);
-          if (parsed) setState(parsed);
+          if (parsed) {
+            lastStateHashRef.current = computeStateHash(parsed, viewingHistoryIdRef.current);
+            setState(parsed);
+          }
         }
         try {
           const authRes = await app.callServerTool({
@@ -333,8 +273,10 @@ export function AppRoot() {
           if (!disposed) {
             const authParsed = extractStructured<{
               auth?: { loggedIn: boolean; uname?: string; mid?: number; savedAt?: string };
+              deps?: BiliDepsState;
             }>(authRes);
             if (authParsed?.auth) setBiliAuth(authParsed.auth);
+            if (authParsed?.deps) setBiliDeps(authParsed.deps);
           }
         } catch {
           // ignore auth status probe errors on startup
@@ -355,10 +297,29 @@ export function AppRoot() {
     setViewingHistoryId(null);
     setShowHistoryDrawer(false);
     setShowTrickDrawer(false);
+    setShowConceptMap(false);
+    setSelectedConceptId(null);
+    setProblemFilter('all');
     setBiliInput('');
     setBiliRange('');
+    setBiliImportError(null);
     setLastImportedBili(null);
+    setSnoozedWarmupKey(null);
   }, [currentActiveDomainId]);
+
+  // Lazily fetch base64 visuals when switching to a history board snapshot
+  useEffect(() => {
+    if (!connected || !viewingHistoryId) return;
+    const cur = stateRef.current;
+    if (!cur) return;
+    const activeDom =
+      cur.store.domains.find((d) => d.id === cur.activeDomainId) ??
+      cur.store.domains[0] ??
+      null;
+    const snap = (activeDom?.boardHistory ?? []).find((s) => s.id === viewingHistoryId);
+    if (!snap || !snap.visuals.some((v) => !v.imageDataUrl)) return;
+    void refreshState(false, viewingHistoryId);
+  }, [connected, viewingHistoryId, refreshState]);
 
   // Poll Bilibili QR login status (kept strictly before any early return)
   useEffect(() => {
@@ -378,10 +339,12 @@ export function AppRoot() {
           status: 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error';
           message: string;
           auth?: { loggedIn: boolean; uname?: string; mid?: number; savedAt?: string };
+          deps?: BiliDepsState;
         }>(res);
         if (!parsed) return;
         if (parsed.status === 'confirmed') {
           if (parsed.auth) setBiliAuth(parsed.auth);
+          if (parsed.deps) setBiliDeps(parsed.deps);
           setBiliQr(null);
           notify(`B 站登录成功${parsed.auth?.uname ? ` · ${parsed.auth.uname}` : ''}`);
         } else {
@@ -438,21 +401,214 @@ export function AppRoot() {
 
   const mutate = useCallback(
     async <R,>(toolName: string, args: Record<string, unknown>, okMsg?: string): Promise<R | null> => {
+      inFlightMutateCountRef.current += 1;
+      ++stateReqSeqRef.current;
       setBusy(true);
       try {
         const res = await callTool<R & { state?: FullAppState }>(toolName, args);
-        if (res.state) setState(res.state);
+        if (res.state) {
+          ++stateReqSeqRef.current;
+          lastStateHashRef.current = computeStateHash(res.state, viewingHistoryIdRef.current);
+          setState(res.state);
+        }
         if (okMsg) notify(okMsg);
         return res;
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err));
         return null;
       } finally {
+        inFlightMutateCountRef.current = Math.max(0, inFlightMutateCountRef.current - 1);
         setBusy(false);
       }
     },
     [callTool, notify]
   );
+
+  const handleOpenVideoRef = useCallback(
+    async (ref: BoardVideoRef) => {
+      const url = buildBiliJumpUrl(ref);
+      const app = appRef.current;
+      if (app) {
+        try {
+          const res = await app.openLink({ url });
+          if (!res?.isError) return;
+        } catch {
+          // fallback below
+        }
+      }
+      try {
+        const win = window.open(url, '_blank', 'noopener,noreferrer');
+        if (win) return;
+      } catch {
+        // fallback below
+      }
+      try {
+        await navigator.clipboard.writeText(url);
+        notify('已复制原片空降链接');
+      } catch {
+        notify(`打开原片失败：${url}`);
+      }
+    },
+    [notify]
+  );
+
+  const handleCopyVideoTimestamp = useCallback(
+    async (ref: BoardVideoRef) => {
+      const ts = formatVideoTimestamp(ref.startSec);
+      const pageTag = ref.page && ref.page > 1 ? ` P${Math.floor(ref.page)}` : '';
+      const text = `${ts} 这句没听懂（${ref.bvid}${pageTag}）`;
+      try {
+        await navigator.clipboard.writeText(text);
+        notify(`已复制：${ts} 这句没听懂`);
+      } catch {
+        notify(`复制失败，请手动提问：${text}`);
+      }
+    },
+    [notify]
+  );
+
+  // Sprint mode, active problem micro-timer, stuck nudge & session streak (all hooks strictly before early returns)
+  const [problemSession, setProblemSession] = useState<{ key: string; startedAt: number } | null>(
+    null
+  );
+  const [isProblemOverThreshold, setIsProblemOverThreshold] = useState(false);
+  const [stuckNudgeDismissed, setStuckNudgeDismissed] = useState(false);
+  const [sessionStreak, setSessionStreak] = useState(0);
+  const [streakPulse, setStreakPulse] = useState(false);
+  const streakPulseTimerRef = useRef<number | null>(null);
+  const prevSolvedRef = useRef<{ domainId: string | null; solved: number } | null>(null);
+
+  const handleProblemThresholdReached = useCallback(() => {
+    setIsProblemOverThreshold((prev) => (prev ? prev : true));
+  }, []);
+
+  const earlyDomains = state?.store.domains ?? [];
+  const earlyActiveDomain =
+    earlyDomains.find((d) => d.id === state?.activeDomainId) ?? earlyDomains[0] ?? null;
+  const liveActiveProblem = viewingHistoryId
+    ? null
+    : (earlyActiveDomain?.teachingBoard?.activeProblem ?? null);
+  const activeProblemKey = liveActiveProblem
+    ? `${earlyActiveDomain?.id ?? ''}::${liveActiveProblem.problemId ?? ''}::${liveActiveProblem.title ?? ''}::${liveActiveProblem.stem ?? ''}`
+    : null;
+  const earlySolvedCount = (earlyActiveDomain?.problemMap ?? []).filter(
+    (p) => p.status === 'solved'
+  ).length;
+  const sprintMode = Boolean(state?.store.profile.sprintMode);
+
+  const bumpStreak = useCallback((delta = 1) => {
+    if (delta <= 0) return;
+    setSessionStreak((prev) => prev + delta);
+    setStreakPulse(true);
+    if (streakPulseTimerRef.current !== null) {
+      window.clearTimeout(streakPulseTimerRef.current);
+    }
+    streakPulseTimerRef.current = window.setTimeout(() => {
+      setStreakPulse(false);
+      streakPulseTimerRef.current = null;
+    }, 900);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (streakPulseTimerRef.current !== null) {
+        window.clearTimeout(streakPulseTimerRef.current);
+      }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    setStuckNudgeDismissed(false);
+    setIsProblemOverThreshold(false);
+    setProblemSession(activeProblemKey ? { key: activeProblemKey, startedAt: Date.now() } : null);
+  }, [activeProblemKey]);
+
+  useEffect(() => {
+    const domId = earlyActiveDomain?.id ?? null;
+    const prev = prevSolvedRef.current;
+    if (!prev || prev.domainId !== domId) {
+      prevSolvedRef.current = { domainId: domId, solved: earlySolvedCount };
+      return;
+    }
+    if (earlySolvedCount > prev.solved) {
+      bumpStreak(earlySolvedCount - prev.solved);
+    }
+    prevSolvedRef.current = { domainId: domId, solved: earlySolvedCount };
+  }, [earlyActiveDomain?.id, earlySolvedCount, bumpStreak]);
+
+  const [snoozedWarmupKey, setSnoozedWarmupKey] = useState<string | null>(null);
+  const rawWarmupSuggestions = state?.warmupSuggestions ?? [];
+  const currentWarmupKey =
+    rawWarmupSuggestions.length > 0
+      ? `${earlyActiveDomain?.id ?? ''}::${rawWarmupSuggestions.map((w) => w.id).join('|')}`
+      : null;
+  const visibleWarmupSuggestions =
+    currentWarmupKey && snoozedWarmupKey !== currentWarmupKey ? rawWarmupSuggestions : [];
+
+  const handleSnoozeWarmup = useCallback(
+    async (items: WarmupSuggestion[]) => {
+      if (!earlyActiveDomain || items.length === 0) return;
+      if (currentWarmupKey) {
+        setSnoozedWarmupKey(currentWarmupKey);
+      }
+      const res = await mutate<{ snoozedProblems: number; snoozedNodes: number }>(
+        'app_snooze_warmup',
+        {
+          domainId: earlyActiveDomain.id,
+          targets: items.map((item) => ({
+            targetKind: item.targetKind,
+            targetId: item.targetId,
+          })),
+        },
+        '已轻盈跳过，两天后再顺手问候'
+      );
+      if (!res) {
+        setSnoozedWarmupKey(null);
+      }
+    },
+    [earlyActiveDomain, currentWarmupKey, mutate]
+  );
+
+  const handleStartWarmup = useCallback(
+    async (item: WarmupSuggestion) => {
+      if (!earlyActiveDomain) return;
+      if (item.targetKind === 'problem') {
+        const loaded = await mutate<{ loaded: boolean }>(
+          'app_problem_map',
+          { action: 'load_to_board', domainId: earlyActiveDomain.id, problemId: item.targetId },
+          '已载入热身小题'
+        );
+        if (loaded?.loaded) {
+          setViewingHistoryId(null);
+          setActivePage('board');
+        }
+        const trickHint = item.trickTitle ? `（可顺手参考我的口诀「${item.trickTitle}」）` : '';
+        await sendOrCopy(
+          `我想顺手做 1 分钟热身小题：「${item.title}」（ID: ${item.targetId}）${trickHint}。请先复述题干，不要剧透答案与解析，用 1 个轻量提问带我快速热身，完成后通过 commit_learning_update(problemUpdates=...) 更新状态。`,
+          '顺手热身'
+        );
+        return;
+      }
+      const trickHint = item.trickTitle ? `，可顺手关联口诀「${item.trickTitle}」` : '';
+      await sendOrCopy(
+        `我想用 1 分钟顺手温习一下节点「${item.title}」${trickHint}。请先抛 1 个不剧透的轻量回忆提问，帮我快速激活记忆。`,
+        '顺手热身'
+      );
+    },
+    [earlyActiveDomain, mutate, sendOrCopy]
+  );
+
+  const handleToggleSprintMode = useCallback(async () => {
+    const next = !sprintMode;
+    await mutate(
+      'app_save_profile',
+      { profile: { sprintMode: next } },
+      next ? '⚡ 已开启极速专注模式（短回复 · 少等待）' : '已退出极速专注模式'
+    );
+  }, [sprintMode, mutate]);
 
   if (error && !state) {
     return (
@@ -523,6 +679,17 @@ export function AppRoot() {
     null;
 
   const mainlineText = board?.mainlineGoal || nextNode?.title || activeDomain?.goal || '';
+  const conceptMap = activeDomain?.conceptMap ?? null;
+  const hasConceptMap = Boolean(
+    conceptMap && (conceptMap.oneLiner?.trim() || conceptMap.coreConcepts.length > 0)
+  );
+  const conceptNameById = new Map(
+    (conceptMap?.coreConcepts ?? []).map((c) => [c.id, c.name])
+  );
+  const selectedConceptName =
+    selectedConceptId && conceptNameById.has(selectedConceptId)
+      ? conceptNameById.get(selectedConceptId)!
+      : null;
   const allTricks: TrickCard[] = activeDomain?.tricks ?? [];
   const draftTricksCount = allTricks.filter((t) => t.status === 'draft').length;
   const getSavedTricksForNode = (nodeId?: string): TrickCard[] => {
@@ -559,6 +726,20 @@ export function AppRoot() {
     });
   const feishuImages = feishu.recentItems.filter((it) => it.type === 'image');
   const feishuTexts = feishu.recentItems.filter((it) => it.type === 'text');
+  const allProblems: ProblemMapItem[] = activeDomain?.problemMap ?? [];
+  const pmTotal = allProblems.length;
+  const pmSolved = allProblems.filter((p) => p.status === 'solved').length;
+  const pmNeedsReview = allProblems.filter((p) => p.status === 'needs_review').length;
+  const pmTodoCount = allProblems.filter(
+    (p) => p.status === 'todo' || p.status === 'in_progress'
+  ).length;
+  const pmPercent = pmTotal > 0 ? Math.round((pmSolved / pmTotal) * 100) : 0;
+  const visibleProblems = allProblems.filter((p) => {
+    if (problemFilter === 'todo') return p.status === 'todo' || p.status === 'in_progress';
+    if (problemFilter === 'needs_review') return p.status === 'needs_review';
+    if (problemFilter === 'solved') return p.status === 'solved';
+    return true;
+  });
   const inboxCount = pendingProposals.length + unresolvedMistakes.length;
   const hasWorkspaceBadge = inboxCount > 0 || feishu.recentItems.length > 0;
 
@@ -672,9 +853,68 @@ export function AppRoot() {
         oneLiner,
         source: '大黑板收藏',
         status: 'saved',
+        ...(note.videoRef ? { videoRef: note.videoRef } : {}),
       },
       `已收藏「${title}」到口诀本`
     );
+  };
+
+  const handleAddBoardNote = async (draft: {
+    title?: string;
+    content: string;
+    kind: BoardNoteKind;
+  }): Promise<boolean> => {
+    if (!activeDomain) return false;
+    const res = await mutate<{ note: BoardNote }>(
+      'app_update_board_note',
+      {
+        action: 'add',
+        domainId: activeDomain.id,
+        ...(draft.title ? { title: draft.title } : {}),
+        content: draft.content,
+        kind: draft.kind,
+      },
+      '已写入黑板'
+    );
+    if (res?.note) {
+      setViewingHistoryId(null);
+      return true;
+    }
+    return false;
+  };
+
+  const handleUpdateBoardNote = async (
+    noteId: string,
+    patch: { title: string; content: string; kind: BoardNoteKind }
+  ): Promise<boolean> => {
+    if (!activeDomain) return false;
+    const res = await mutate<{ note: BoardNote }>(
+      'app_update_board_note',
+      {
+        action: 'update',
+        domainId: activeDomain.id,
+        noteId,
+        title: patch.title,
+        content: patch.content,
+        kind: patch.kind,
+      },
+      '已保存板书修改'
+    );
+    return Boolean(res?.note);
+  };
+
+  const handleDeleteBoardNote = async (noteId: string): Promise<boolean> => {
+    if (!activeDomain) return false;
+    const res = await mutate<{ deleted: boolean }>(
+      'app_update_board_note',
+      {
+        action: 'delete',
+        domainId: activeDomain.id,
+        noteId,
+      },
+      '已删除板书'
+    );
+    return Boolean(res?.deleted);
   };
 
   const handlePromoteTrick = async (trick: TrickCard) => {
@@ -713,6 +953,43 @@ export function AppRoot() {
       'app_delete_trick',
       { domainId: activeDomain.id, trickId },
       '已删除口诀'
+    );
+  };
+
+  const handleLoadProblemToBoard = async (item: ProblemMapItem) => {
+    if (!activeDomain) return;
+    const res = await mutate<{ loaded: boolean }>(
+      'app_problem_map',
+      { action: 'load_to_board', domainId: activeDomain.id, problemId: item.id },
+      '已载入大黑板'
+    );
+    if (res?.loaded) {
+      setViewingHistoryId(null);
+      setActivePage('board');
+    }
+  };
+
+  const handleUpdateProblemStatus = async (item: ProblemMapItem, status: ProblemStatus) => {
+    if (!activeDomain) return;
+    const label =
+      status === 'solved'
+        ? '已标记打穿'
+        : status === 'needs_review'
+          ? '已标记为错题'
+          : '已重置为待刷';
+    await mutate(
+      'app_problem_map',
+      { action: 'update_status', domainId: activeDomain.id, problemId: item.id, status },
+      label
+    );
+  };
+
+  const handleDeleteProblem = async (problemId: string) => {
+    if (!activeDomain) return;
+    await mutate(
+      'app_problem_map',
+      { action: 'delete', domainId: activeDomain.id, problemId },
+      '已移除该题'
     );
   };
 
@@ -783,11 +1060,13 @@ export function AppRoot() {
     if (!appRef.current || biliAuthLoading) return;
     setBiliAuthLoading(true);
     try {
-      await appRef.current.callServerTool({
+      const logoutRes = await appRef.current.callServerTool({
         name: 'app_bili_auth',
         arguments: { action: 'logout' },
       });
-      setBiliAuth({ loggedIn: false });
+      const parsed = extractStructured<{ auth?: BiliAuthState; deps?: BiliDepsState }>(logoutRes);
+      setBiliAuth(parsed?.auth ?? { loggedIn: false });
+      if (parsed?.deps) setBiliDeps(parsed.deps);
       setBiliQr(null);
       notify('已退出 B 站登录');
     } catch (err) {
@@ -807,6 +1086,7 @@ export function AppRoot() {
     }
     const timeRange = biliRange.trim();
     setBiliImporting(true);
+    setBiliImportError(null);
     try {
       const res = await mutate<{
         imported: boolean;
@@ -820,11 +1100,14 @@ export function AppRoot() {
       });
       if (res?.imported && res.digest) {
         setLastImportedBili(res.digest);
+        setBiliImportError(null);
         setBiliInput('');
         setBiliRange('');
         notify(`已导入 B 站视频：${res.digest.title || res.digest.bvid}`);
       } else if (res) {
-        notify(res.error || '导入 B 站视频失败');
+        const msg = res.error || '导入 B 站视频失败';
+        setBiliImportError(msg);
+        notify(msg);
       }
     } finally {
       setBiliImporting(false);
@@ -952,767 +1235,146 @@ export function AppRoot() {
      PAGE 1: Dedicated Full-Screen Handwritten Chalkboard
      ═══════════════════════════════════════════════════ */
   if (activePage === 'board') {
-    const pageIndicator = isReadOnly
-      ? `历史 ${historyIndex + 1} / ${boardHistory.length}`
-      : boardHistory.length > 0
-        ? `当前页 · 已存 ${boardHistory.length} 页`
-        : '当前页';
-
     return (
-      <div className={`chalkboard-page surface-${boardSurface}`}>
-        <header className="cb-topbar">
-          <div className="cb-topbar-row">
-            {renderPageSwitch('board')}
-            <select
-              className="cb-domain-select"
-              value={activeDomain?.id ?? ''}
-              disabled={busy || domains.length === 0}
-              onChange={(e) =>
-                void mutate(
-                  'app_switch_domain',
-                  { action: 'switch', domainId: e.target.value },
-                  '已切换领域'
-                )
-              }
-              aria-label="切换领域"
-            >
-              {domains.length === 0 && <option value="">未建领域</option>}
-              {domains.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.icon} {d.name}
-                </option>
-              ))}
-            </select>
-            <button
-              className="cb-surface-btn"
-              title={boardSurface === 'chalkboard' ? '切换为暖米白笔记纸' : '切换为墨绿大黑板'}
-              onClick={toggleBoardSurface}
-            >
-              {boardSurface === 'chalkboard' ? '☀ 笔记纸' : '☾ 黑板'}
-            </button>
-            <button
-              type="button"
-              className={`cb-surface-btn cb-bili-top-btn ${showBiliDrawer ? 'active' : ''} ${biliAuth.loggedIn ? 'is-logged-in' : ''}`}
-              title={biliAuth.loggedIn ? `B 站已登录：${biliAuth.uname || '用户'}` : '扫码登录 B 站（持久化不掉线）'}
-              onClick={handleToggleBiliDrawer}
-            >
-              {biliAuth.loggedIn ? `📺 ${biliAuth.uname || '已登录'}` : '📺 B站登录'}
-            </button>
-          </div>
-
-          {activeDomain && (
-            <div className="cb-controls-row">
-              <div className="cb-pager">
-                <button
-                  className="cb-tool-btn cb-pager-arrow"
-                  disabled={!canGoOlder}
-                  onClick={handleGoOlder}
-                  title="上一页（更早）"
-                  aria-label="上一页"
-                >
-                  ‹
-                </button>
-                <button
-                  className={`cb-tool-btn cb-history-btn ${showHistoryDrawer ? 'active' : ''}`}
-                  onClick={() =>
-                    setShowHistoryDrawer((v) => {
-                      const next = !v;
-                      if (next) {
-                        setShowTrickDrawer(false);
-                        setShowBiliDrawer(false);
-                      }
-                      return next;
-                    })
-                  }
-                  title="查看历史板书"
-                >
-                  历史 ({boardHistory.length})
-                </button>
-                <button
-                  className="cb-tool-btn cb-pager-arrow"
-                  disabled={!canGoNewer}
-                  onClick={handleGoNewer}
-                  title="下一页（更新/回到当前）"
-                  aria-label="下一页"
-                >
-                  ›
-                </button>
-              </div>
-              <div className="cb-actions">
-                <button
-                  className="cb-tool-btn cb-research-btn"
-                  disabled={busy}
-                  onClick={handleResearchTrick}
-                  title="让 AI 检索名师类比与口诀，验算边界后写上黑板"
-                >
-                  🔍 查名师口诀
-                </button>
-                <button
-                  className={`cb-tool-btn cb-trick-btn ${showTrickDrawer ? 'active' : ''} ${draftTricksCount > 0 ? 'has-badge' : ''}`}
-                  onClick={() =>
-                    setShowTrickDrawer((v) => {
-                      const next = !v;
-                      if (next) {
-                        setShowHistoryDrawer(false);
-                        setShowBiliDrawer(false);
-                      }
-                      return next;
-                    })
-                  }
-                  title="打开口诀本抽屉"
-                >
-                  💡 口诀 ({allTricks.length})
-                  {draftTricksCount > 0 && (
-                    <span className="cb-btn-badge cb-trick-badge">{draftTricksCount}</span>
-                  )}
-                </button>
-                <button
-                  className={`cb-tool-btn cb-takeover-btn ${feishuImages.length > 0 ? 'has-badge' : ''}`}
-                  disabled={busy}
-                  onClick={() => void handlePullFeishuPhoto()}
-                  title="一键拉取最新飞书照片到黑板"
-                >
-                  📥 飞书图
-                  {feishuImages.length > 0 && (
-                    <span className="cb-btn-badge">{feishuImages.length}</span>
-                  )}
-                </button>
-                <button
-                  className="cb-tool-btn cb-takeover-btn"
-                  disabled={busy || !nextNode}
-                  onClick={() => void handleSyncActiveNode()}
-                  title="一键同步当前学习节点到黑板"
-                >
-                  🔄 同步节点
-                </button>
-                <button
-                  className="cb-tool-btn cb-new-btn"
-                  disabled={busy || !hasCurrentBoardContent}
-                  onClick={() => void handleArchiveNewPage()}
-                  title="把当前板书存进历史并开启新的一页"
-                >
-                  + 新页
-                </button>
-                <button
-                  className="cb-tool-btn cb-clear-btn"
-                  disabled={busy || !hasCurrentBoardContent}
-                  onClick={() => void handleClearBoard()}
-                  title="归档当前板书后清空黑板"
-                >
-                  清空
-                </button>
-              </div>
-            </div>
-          )}
-        </header>
-
-        {showBiliDrawer && (
-          <div className="cb-history-drawer cb-bili-drawer">
-            <div className="cb-history-head">
-              <span>📺 B 站账号登录</span>
-              <button
-                type="button"
-                className="cb-link-btn"
-                onClick={() => setShowBiliDrawer(false)}
-              >
-                收起
-              </button>
-            </div>
-            {biliAuth.loggedIn ? (
-              <div className="cb-bili-drawer-logged">
-                <div className="cb-bili-auth-status">
-                  ✅ 已登录 · {biliAuth.uname || 'B 站用户'}
-                </div>
-                <div className="cb-bili-qr-msg">
-                  登录态已本地持久化（重启不掉），搜索与字幕抓取将自动复用。
-                </div>
-                <div className="cb-bili-qr-actions">
-                  <button
-                    type="button"
-                    className="cb-trick-action-btn"
-                    disabled={biliAuthLoading}
-                    onClick={() => void handleLogoutBili()}
-                  >
-                    {biliAuthLoading ? '退出中…' : '退出登录'}
-                  </button>
-                </div>
-              </div>
-            ) : biliAuthLoading && !biliQr ? (
-              <div className="cb-bili-qr-msg">正在生成 B 站登录二维码…</div>
-            ) : biliAuthError ? (
-              <div className="cb-bili-drawer-logged">
-                <div className="cb-bili-auth-error">{biliAuthError}</div>
-                <div className="cb-bili-qr-actions">
-                  <button
-                    type="button"
-                    className="cb-trick-action-btn cb-bili-extract-btn"
-                    disabled={biliAuthLoading}
-                    onClick={() => void handleStartBiliQr()}
-                  >
-                    重试
-                  </button>
-                </div>
-              </div>
-            ) : biliQr ? (
-              <div className="cb-bili-qr-box">
-                <img
-                  src={biliQr.qrDataUrl}
-                  alt="B站扫码登录"
-                  className="cb-bili-qr-img"
-                />
-                <div className="cb-bili-qr-meta">
-                  <div className="cb-bili-qr-msg">{biliQr.message}</div>
-                  <div className="cb-bili-qr-actions">
-                    <button
-                      type="button"
-                      className="cb-trick-action-btn cb-bili-extract-btn"
-                      disabled={biliAuthLoading}
-                      onClick={() => void handleStartBiliQr()}
-                    >
-                      刷新二维码
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="cb-bili-qr-actions">
-                <button
-                  type="button"
-                  className="cb-trick-action-btn cb-bili-extract-btn"
-                  disabled={biliAuthLoading}
-                  onClick={() => void handleStartBiliQr()}
-                >
-                  生成登录二维码
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {showHistoryDrawer && activeDomain && (
-          <div className="cb-history-drawer">
-            <div className="cb-history-head">
-              <span>历史板书（最近 {boardHistory.length}/30 页）</span>
-              <button
-                className="cb-link-btn"
-                onClick={() => setShowHistoryDrawer(false)}
-              >
-                收起
-              </button>
-            </div>
-            {boardHistory.length === 0 ? (
-              <div className="cb-history-empty">还没有存档页，点击「+ 新页」或覆盖更新板书时会自动留存。</div>
-            ) : (
-              <div className="cb-history-list">
-                {boardHistory.map((snap, idx) => (
-                  <div
-                    key={snap.id}
-                    className={`cb-history-item ${viewingHistoryId === snap.id ? 'active' : ''}`}
-                    onClick={() => {
-                      setViewingHistoryId(snap.id);
-                      setShowHistoryDrawer(false);
-                    }}
-                  >
-                    <div className="cb-history-item-main">
-                      <span className="cb-history-idx">#{boardHistory.length - idx}</span>
-                      <span className="cb-history-title" title={snap.title}>
-                        {snap.title}
-                      </span>
-                    </div>
-                    <div className="cb-history-item-meta">
-                      <span>{formatHistoryTime(snap.savedAt)}</span>
-                      <span>{snap.notes.length} 块</span>
-                      <button
-                        className="cb-history-del"
-                        disabled={busy}
-                        title="删除这页历史"
-                        aria-label="删除这页历史"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleDeleteHistory(snap.id);
-                        }}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {showTrickDrawer && activeDomain && (
-          <div className="cb-trick-drawer">
-            <div className="cb-history-head cb-trick-head">
-              <div className="cb-trick-head-left">
-                <span>口诀本（{allTricks.length}）</span>
-                <div className="cb-trick-scope" role="tablist" aria-label="口诀筛选">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={trickScope === 'node'}
-                    className={`cb-trick-scope-btn ${trickScope === 'node' ? 'active' : ''}`}
-                    onClick={() => setTrickScope('node')}
-                  >
-                    当前节点 ({nodeTricksCount})
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={trickScope === 'all'}
-                    className={`cb-trick-scope-btn ${trickScope === 'all' ? 'active' : ''}`}
-                    onClick={() => setTrickScope('all')}
-                  >
-                    全部 ({allTricks.length})
-                  </button>
-                </div>
-              </div>
-              <button
-                className="cb-link-btn"
-                onClick={() => setShowTrickDrawer(false)}
-              >
-                收起
-              </button>
-            </div>
-            <details className="cb-bili-bar">
-              <summary className="cb-bili-summary">
-                <span>📺 导入 B 站视频</span>
-                <span
-                  className={`cb-bili-badge ${biliAuth.loggedIn ? 'is-ok' : 'is-warn'}`}
-                  title={biliAuth.loggedIn ? `已登录 ${biliAuth.uname || ''}` : '未登录 B 站，点开可扫码登录'}
-                >
-                  {biliAuth.loggedIn ? `已登录${biliAuth.uname ? ` · ${biliAuth.uname}` : ''}` : '未登录'}
-                </span>
-                {lastImportedBili && (
-                  <span className="cb-bili-badge" title={lastImportedBili.title || lastImportedBili.bvid}>
-                    已就绪 · {lastImportedBili.bvid}
-                  </span>
-                )}
-              </summary>
-              <div className="cb-bili-auth-row">
-                <span className="cb-bili-auth-status">
-                  {biliAuth.loggedIn
-                    ? `✅ 已登录 · ${biliAuth.uname || 'B 站用户'}`
-                    : '未登录（扫码可解锁搜索与 CC/AI 字幕）'}
-                </span>
-                {biliAuth.loggedIn ? (
-                  <button
-                    type="button"
-                    className="cb-trick-action-btn"
-                    disabled={biliAuthLoading}
-                    onClick={() => void handleLogoutBili()}
-                  >
-                    {biliAuthLoading ? '退出中…' : '退出'}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="cb-trick-action-btn cb-bili-extract-btn"
-                    disabled={biliAuthLoading}
-                    onClick={() => void handleStartBiliQr()}
-                  >
-                    {biliAuthLoading ? '获取中…' : '扫码登录'}
-                  </button>
-                )}
-              </div>
-              {biliQr && (
-                <div className="cb-bili-qr-box">
-                  <img
-                    src={biliQr.qrDataUrl}
-                    alt="B站扫码登录"
-                    className="cb-bili-qr-img"
-                  />
-                  <div className="cb-bili-qr-meta">
-                    <div className="cb-bili-qr-msg">{biliQr.message}</div>
-                    <div className="cb-bili-qr-actions">
-                      <button
-                        type="button"
-                        className="cb-trick-action-btn"
-                        disabled={biliAuthLoading}
-                        onClick={() => void handleStartBiliQr()}
-                      >
-                        刷新
-                      </button>
-                      <button
-                        type="button"
-                        className="cb-trick-action-btn"
-                        onClick={() => setBiliQr(null)}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-              <form className="cb-bili-form" onSubmit={(e) => void handleImportBili(e)}>
-                <input
-                  type="text"
-                  className="cb-bili-input"
-                  value={biliInput}
-                  disabled={busy || biliImporting}
-                  placeholder="贴 BV 号或链接"
-                  aria-label="B 站 BV 号或链接"
-                  onChange={(e) => setBiliInput(e.target.value)}
-                />
-                <input
-                  type="text"
-                  className="cb-bili-input cb-bili-range"
-                  value={biliRange}
-                  disabled={busy || biliImporting}
-                  placeholder="08:15-12:40"
-                  aria-label="可选时间区间"
-                  onChange={(e) => setBiliRange(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="cb-trick-action-btn cb-bili-submit-btn"
-                  disabled={busy || biliImporting || !biliInput.trim()}
-                >
-                  {biliImporting ? '导入中…' : '导入'}
-                </button>
-              </form>
-              {lastImportedBili && (
-                <div className="cb-bili-result">
-                  <span
-                    className="cb-bili-result-title"
-                    title={`${lastImportedBili.title} · ${lastImportedBili.sourceKind}`}
-                  >
-                    {lastImportedBili.title || lastImportedBili.bvid}
-                    {lastImportedBili.timeRange ? ` (${lastImportedBili.timeRange})` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    className="cb-trick-action-btn cb-bili-extract-btn"
-                    disabled={busy}
-                    onClick={handleExtractBiliTrick}
-                  >
-                    让 AI 提炼口诀
-                  </button>
-                </div>
-              )}
-            </details>
-            {visibleTricks.length === 0 ? (
-              <div className="cb-history-empty">
-                {trickScope === 'node'
-                  ? '当前节点还没有口诀，可点「🔍 查名师口诀」或在板书右上角点「⭐ 收藏」。'
-                  : '还没有收藏口诀，点「🔍 查名师口诀」或在板书右上角点「⭐ 收藏」。'}
-              </div>
-            ) : (
-              <div className="cb-trick-list">
-                {visibleTricks.map((t) => {
-                  const isDraft = t.status === 'draft';
-                  return (
-                    <div
-                      key={t.id}
-                      className={`cb-trick-card ${isDraft ? 'is-draft' : ''} ${t.pinned ? 'is-pinned' : ''}`}
-                    >
-                      <div className="cb-trick-card-head">
-                        <div className="cb-trick-card-title-wrap">
-                          <span className="cb-trick-kind-pill">{trickKindLabel(t.kind)}</span>
-                          <span className="cb-trick-title">{t.title}</span>
-                          {isDraft && <span className="cb-trick-status-draft">待确认</span>}
-                        </div>
-                        <div className="cb-trick-actions">
-                          {isDraft ? (
-                            <button
-                              type="button"
-                              className="cb-trick-action-btn cb-trick-confirm-btn"
-                              disabled={busy}
-                              title="确认并转正到口诀本"
-                              onClick={() => void handlePromoteTrick(t)}
-                            >
-                              ✓ 转正
-                            </button>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className={`cb-trick-action-btn cb-trick-star-btn ${t.pinned ? 'active' : ''}`}
-                                disabled={busy}
-                                title={t.pinned ? '取消置顶' : '置顶口诀'}
-                                aria-label={t.pinned ? '取消置顶' : '置顶口诀'}
-                                onClick={() => void handleTogglePinTrick(t)}
-                              >
-                                {t.pinned ? '⭐' : '☆'}
-                              </button>
-                              <button
-                                type="button"
-                                className="cb-trick-action-btn cb-trick-pin-btn"
-                                disabled={busy}
-                                title="作为口诀板书贴上黑板"
-                                onClick={() => void handlePinTrickToBoard(t)}
-                              >
-                                📌 贴上黑板
-                              </button>
-                            </>
-                          )}
-                          <button
-                            type="button"
-                            className="cb-history-del cb-trick-del-btn"
-                            disabled={busy}
-                            title="删除这条口诀"
-                            aria-label="删除这条口诀"
-                            onClick={() => void handleDeleteTrick(t.id)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </div>
-                      <BoardText text={t.oneLiner} className="cb-trick-oneliner" />
-                      {(t.boundary || t.source) && (
-                        <div className="cb-trick-meta">
-                          {t.boundary && (
-                            <span className="cb-trick-meta-line">
-                              <strong>边界：</strong>
-                              <BoardText text={t.boundary} inline />
-                            </span>
-                          )}
-                          {t.source && (
-                            <span className="cb-trick-meta-line">
-                              <strong>出处：</strong>
-                              {t.source}
-                            </span>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {isReadOnly && viewingSnapshot && (
-          <div className="cb-readonly-bar">
-            <span className="cb-readonly-label">
-              📜 历史板书（只读）· {formatHistoryTime(viewingSnapshot.savedAt)}
-            </span>
-            <button
-              className="cb-link-btn"
-              onClick={() => setViewingHistoryId(null)}
-            >
-              回到当前
-            </button>
-          </div>
-        )}
-
-        <main className="cb-canvas">
-          {domains.length === 0 ? (
-            <div className="cb-empty cb-welcome">
-              <div className="cb-empty-mark" aria-hidden="true">✦</div>
-              <div className="cb-empty-title">大黑板已擦净，随时开讲</div>
-              <div className="cb-empty-desc">
-                还没创建学习领域。30 秒建档后，AI 老师会把公式、矩阵推导和易错点手写在这块黑板上。
-              </div>
-              <div className="cb-empty-actions">
-                <button
-                  className="cb-cta-btn"
-                  onClick={() =>
-                    void sendOrCopy(
-                      '我想用 Enkyklios 系统学习一门新东西，请用 30 秒极速问我几个问题完成学习画像建档，然后帮我拆解底层逻辑和路线图。',
-                      '开始建档'
-                    )
-                  }
-                >
-                  ▶ 开始学一门新东西
-                </button>
-                <button
-                  className="cb-ghost-btn"
-                  disabled={busy}
-                  onClick={() => void mutate('app_reset_store', { mode: 'demo' }, '已加载示例数据')}
-                >
-                  加载示例先看看
-                </button>
-              </div>
-            </div>
-          ) : !hasDisplayedContent ? (
-            <div className="cb-empty">
-              <div className="cb-empty-mark" aria-hidden="true">✎</div>
-              <div className="cb-empty-title">这一页还是空白的</div>
-              <div className="cb-empty-desc">
-                在聊天框提问，老师会把核心概念、公式推导与例题直接写在这块黑板上。
-              </div>
-              <div className="cb-empty-actions">
-                <button
-                  className="cb-cta-btn"
-                  onClick={() =>
-                    void sendOrCopy(
-                      `请把我们当前要学的「${activeDomain?.name ?? '主题'}${nextNode ? ` · ${nextNode.title}` : ''}」的核心概念/公式/推导步骤/易错点通过 open_enkyklios(boardUpdate=...) 写到侧边栏大黑板，聊天框只保留简短引导与 1 个提问。`,
-                      '写上黑板'
-                    )
-                  }
-                >
-                  ✦ 让 AI 写这一页板书
-                </button>
-                <button
-                  className="cb-ghost-btn"
-                  disabled={busy || !nextNode}
-                  onClick={() => void handleSyncActiveNode()}
-                >
-                  🔄 同步当前学习节点
-                </button>
-                <button
-                  className="cb-ghost-btn"
-                  disabled={busy}
-                  onClick={() => void handlePullFeishuPhoto()}
-                >
-                  📥 拉取最新飞书照片{feishuImages.length > 0 ? ` (${feishuImages.length})` : ''}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="cb-writing-area">
-              {displayedMainline && (
-                <div className="cb-mainline">
-                  <span className="cb-mainline-chalk">
-                    <BoardText text={displayedMainline} inline />
-                  </span>
-                  {!isReadOnly && (
-                    <span className="live-pill cb-live-pill" title="每 2.5 秒自动与 AI 板书同步">
-                      <span className="live-dot" />
-                      LIVE
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {displayedNotes.length > 0 && (
-                <div className="board-sheet cb-sheet">
-                  {displayedNotes.map((n) => (
-                    <article key={n.id} className={`board-section note-${n.kind ?? 'concept'}`}>
-                      <div className="board-section-head">
-                        <span className={`chalk-marker marker-${n.kind ?? 'concept'}`} aria-hidden="true" />
-                        <span className="board-section-title">
-                          {n.title || noteKindLabel(n.kind)}
-                        </span>
-                        <div className="board-section-meta">
-                          {n.title && (
-                            <span className={`note-tag tag-${n.kind ?? 'concept'}`}>
-                              {noteKindLabel(n.kind)}
-                            </span>
-                          )}
-                          {!isReadOnly && n.content.trim() && (
-                            <button
-                              type="button"
-                              className="board-save-trick-btn"
-                              disabled={busy}
-                              title="收藏到口诀本"
-                              onClick={() => void handleSaveNoteAsTrick(n)}
-                            >
-                              ⭐ 收藏
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      <BoardText text={n.content} className="board-section-body" />
-                    </article>
-                  ))}
-                </div>
-              )}
-
-              {displayedProblem && (
-                <aside className="problem-corner">
-                  <div className="att-header problem-corner-head">
-                    <span className="problem-corner-badge">
-                      📌 {displayedProblem.title || '例题'}
-                    </span>
-                    {!isReadOnly && (
-                      <div className="problem-corner-actions">
-                        {displayedProblem.title === '飞书拍照题目' && (
-                          <button
-                            className="cb-link-btn cb-ai-teach-btn"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendOrCopy(
-                                `我刚把飞书拍照题目${displayedProblem.constants?.[0] ? `（${displayedProblem.constants[0]}）` : ''}拉到了 Enkyklios 大黑板，请先复述题干与已知常数，再用苏格拉底式单步引导我解答。`,
-                                '让 AI 讲这题'
-                              )
-                            }
-                          >
-                            ▶ 让 AI 讲这题
-                          </button>
-                        )}
-                        <button
-                          className="cb-link-btn"
-                          disabled={busy}
-                          onClick={() =>
-                            void mutate(
-                              'app_clear_board',
-                              { target: 'problem', domainId: activeDomain?.id },
-                              '例题已收起'
-                            )
-                          }
-                        >
-                          收起
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  <BoardText text={displayedProblem.stem} className="problem-stem" />
-                  {displayedProblem.constants && displayedProblem.constants.length > 0 && (
-                    <div className="chip-row">
-                      {displayedProblem.constants.map((c, idx) => (
-                        <span key={idx} className="const-chip">
-                          <BoardText text={c} inline />
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {displayedProblem.currentStep && (
-                    <div className="problem-step">
-                      <strong>当前卡点：</strong>
-                      <BoardText text={displayedProblem.currentStep} inline />
-                    </div>
-                  )}
-                </aside>
-              )}
-
-              {displayedVisuals.length > 0 && (
-                <div className="visual-grid cb-visual-grid">
-                  {displayedVisuals.map((v) => (
-                    <div
-                      key={v.id}
-                      className="visual-tile"
-                      onClick={() => {
-                        if (v.imageDataUrl) {
-                          setLightbox({
-                            src: v.imageDataUrl,
-                            title: v.title,
-                            caption: v.caption,
-                          });
-                        }
-                      }}
-                    >
-                      {v.imageDataUrl ? (
-                        <img src={v.imageDataUrl} alt={v.title} />
-                      ) : (
-                        <div className="visual-fallback">{v.imagePath}</div>
-                      )}
-                      <div className="visual-meta" title={v.caption || v.title}>
-                        {v.title}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </main>
-
-        <footer className="chalk-tray" aria-label="粉笔槽">
-          <div className="chalk-sticks" aria-hidden="true">
-            <span className="chalk-stick chalk-white" />
-            <span className="chalk-stick chalk-yellow" />
-            <span className="chalk-stick chalk-blue" />
-            <span className="chalk-eraser" />
-          </div>
-          <div className="chalk-tray-meta">{pageIndicator}</div>
-        </footer>
-
-        {sharedOverlay}
-      </div>
+      <ChalkboardView
+        boardSurface={boardSurface}
+        pageSwitch={renderPageSwitch('board')}
+        sharedOverlay={sharedOverlay}
+        onToggleBoardSurface={toggleBoardSurface}
+        domains={domains}
+        activeDomain={activeDomain}
+        busy={busy}
+        sprintMode={sprintMode}
+        onSwitchDomain={(domainId) =>
+          void mutate('app_switch_domain', { action: 'switch', domainId }, '已切换领域')
+        }
+        onToggleSprintMode={() => void handleToggleSprintMode()}
+        onResetDemo={() =>
+          void mutate('app_reset_store', { mode: 'demo' }, '已加载示例数据')
+        }
+        onSendOrCopy={(prompt, label) => void sendOrCopy(prompt, label)}
+        boardHistory={boardHistory}
+        viewingHistoryId={viewingHistoryId}
+        historyIndex={historyIndex}
+        viewingSnapshot={viewingSnapshot}
+        isReadOnly={isReadOnly}
+        canGoOlder={canGoOlder}
+        canGoNewer={canGoNewer}
+        showHistoryDrawer={showHistoryDrawer}
+        onGoOlder={handleGoOlder}
+        onGoNewer={handleGoNewer}
+        onToggleHistoryDrawer={() =>
+          setShowHistoryDrawer((v) => {
+            const next = !v;
+            if (next) {
+              setShowTrickDrawer(false);
+              setShowBiliDrawer(false);
+            }
+            return next;
+          })
+        }
+        onCloseHistoryDrawer={() => setShowHistoryDrawer(false)}
+        onSelectHistory={(snapId) => {
+          setViewingHistoryId(snapId);
+          setShowHistoryDrawer(false);
+        }}
+        onBackToCurrent={() => setViewingHistoryId(null)}
+        onDeleteHistory={(snapId) => void handleDeleteHistory(snapId)}
+        onArchiveNewPage={() => void handleArchiveNewPage()}
+        onClearBoard={() => void handleClearBoard()}
+        hasCurrentBoardContent={hasCurrentBoardContent}
+        hasDisplayedContent={hasDisplayedContent}
+        displayedMainline={displayedMainline}
+        displayedNotes={displayedNotes}
+        displayedProblem={displayedProblem}
+        displayedVisuals={displayedVisuals}
+        nextNode={nextNode}
+        feishuImagesCount={feishuImages.length}
+        feishuConfigured={feishu.configured}
+        onPullFeishuPhoto={() => void handlePullFeishuPhoto()}
+        onSyncActiveNode={() => void handleSyncActiveNode()}
+        onSaveNoteAsTrick={(note) => void handleSaveNoteAsTrick(note)}
+        canAddBoardNote={!isReadOnly && activeDomain !== null && displayedNotes.length < 6}
+        onAddBoardNote={handleAddBoardNote}
+        onUpdateBoardNote={handleUpdateBoardNote}
+        onDeleteBoardNote={handleDeleteBoardNote}
+        onEditingChange={setIsEditingBoardNote}
+        onOpenVideoRef={(ref) => void handleOpenVideoRef(ref)}
+        onCopyVideoTimestamp={(ref) => void handleCopyVideoTimestamp(ref)}
+        onOpenLightbox={setLightbox}
+        problemSession={problemSession}
+        isProblemOverThreshold={isProblemOverThreshold}
+        onProblemThresholdReached={handleProblemThresholdReached}
+        stuckNudgeDismissed={stuckNudgeDismissed}
+        onDismissStuckNudge={() => setStuckNudgeDismissed(true)}
+        onMarkProblemSolved={(problemId) =>
+          void mutate(
+            'app_problem_map',
+            {
+              action: 'update_status',
+              domainId: activeDomain?.id,
+              problemId,
+              status: 'solved',
+            },
+            '已标记打穿'
+          )
+        }
+        onClearActiveProblem={() =>
+          void mutate(
+            'app_clear_board',
+            { target: 'problem', domainId: activeDomain?.id },
+            '例题已收起'
+          )
+        }
+        showTrickDrawer={showTrickDrawer}
+        trickScope={trickScope}
+        allTricksCount={allTricks.length}
+        draftTricksCount={draftTricksCount}
+        nodeTricksCount={nodeTricksCount}
+        visibleTricks={visibleTricks}
+        onToggleTrickDrawer={() =>
+          setShowTrickDrawer((v) => {
+            const next = !v;
+            if (next) {
+              setShowHistoryDrawer(false);
+              setShowBiliDrawer(false);
+            }
+            return next;
+          })
+        }
+        onCloseTrickDrawer={() => setShowTrickDrawer(false)}
+        onChangeTrickScope={setTrickScope}
+        onResearchTrick={handleResearchTrick}
+        onPromoteTrick={(trick) => void handlePromoteTrick(trick)}
+        onTogglePinTrick={(trick) => void handleTogglePinTrick(trick)}
+        onPinTrickToBoard={(trick) => void handlePinTrickToBoard(trick)}
+        onDeleteTrick={(trickId) => void handleDeleteTrick(trickId)}
+        showBiliDrawer={showBiliDrawer}
+        biliAuth={biliAuth}
+        biliDeps={biliDeps}
+        biliQr={biliQr}
+        biliAuthLoading={biliAuthLoading}
+        biliAuthError={biliAuthError}
+        biliInput={biliInput}
+        biliRange={biliRange}
+        biliImporting={biliImporting}
+        biliImportError={biliImportError}
+        lastImportedBili={lastImportedBili}
+        onToggleBiliDrawer={handleToggleBiliDrawer}
+        onCloseBiliDrawer={() => setShowBiliDrawer(false)}
+        onStartBiliQr={() => void handleStartBiliQr()}
+        onCancelBiliQr={() => setBiliQr(null)}
+        onLogoutBili={() => void handleLogoutBili()}
+        onChangeBiliInput={setBiliInput}
+        onChangeBiliRange={setBiliRange}
+        onImportBili={(e) => void handleImportBili(e)}
+        onExtractBiliTrick={handleExtractBiliTrick}
+        sessionStreak={sessionStreak}
+        streakPulse={streakPulse}
+        warmupSuggestions={visibleWarmupSuggestions}
+        onStartWarmup={(item) => void handleStartWarmup(item)}
+        onSnoozeWarmup={(items) => void handleSnoozeWarmup(items)}
+      />
     );
   }
 
@@ -1723,7 +1385,31 @@ export function AppRoot() {
     <div className="hud">
       <div className="workspace-nav-row">
         {renderPageSwitch('workspace')}
-        <span className="pill-ver">v1.0</span>
+        <div className="workspace-nav-right">
+          {sessionStreak > 0 && (
+            <span
+              className={`ws-streak-pill ${streakPulse ? 'is-pulsing' : ''}`}
+              aria-live="polite"
+            >
+              ✦ 连击 {sessionStreak} 步
+            </span>
+          )}
+          <button
+            type="button"
+            className={`ws-sprint-btn ${sprintMode ? 'active' : ''}`}
+            aria-pressed={sprintMode}
+            disabled={busy}
+            title={
+              sprintMode
+                ? '极速专注模式已开启：AI 每轮 2–3 句短回复、只抛 1 个小步问题（点击关闭）'
+                : '开启极速专注模式：把每轮 AI 回复压到 2–3 句，减少等待走神'
+            }
+            onClick={() => void handleToggleSprintMode()}
+          >
+            {sprintMode ? '⚡ 极速中' : '⚡ 极速'}
+          </button>
+          <span className="pill-ver">v1.0</span>
+        </div>
       </div>
 
       {/* 1. 顶部品牌 + 领域切换 + 主线锚点 */}
@@ -1784,14 +1470,45 @@ export function AppRoot() {
           />
         </div>
 
-        {activeDomain && mainlineText && (
+        {activeDomain && hasConceptMap && conceptMap ? (
+          <div className="concept-mainline-wrap">
+            <div className="mainline-bar concept-mainline-bar" title={conceptMap.oneLiner || mainlineText}>
+              <span className="mainline-tag">主线：</span>
+              <span className="mainline-text">
+                {conceptMap.oneLiner ? (
+                  <BoardText text={conceptMap.oneLiner} inline />
+                ) : (
+                  <BoardText text={mainlineText} inline />
+                )}
+              </span>
+              {conceptMap.coreConcepts.length > 0 && (
+                <button
+                  type="button"
+                  className={`concept-map-toggle ${showConceptMap ? 'active' : ''}`}
+                  aria-expanded={showConceptMap}
+                  onClick={() => setShowConceptMap((v) => !v)}
+                >
+                  {showConceptMap ? '收起' : '关系图'}
+                </button>
+              )}
+            </div>
+            {showConceptMap && conceptMap.coreConcepts.length > 0 && (
+              <ConceptMapGraph
+                concepts={conceptMap.coreConcepts}
+                nodes={activeDomain.nodes}
+                selectedConceptId={selectedConceptId}
+                onSelectConcept={(id) => setSelectedConceptId(id || null)}
+              />
+            )}
+          </div>
+        ) : activeDomain && mainlineText ? (
           <div className="mainline-bar" title={mainlineText}>
             <span className="mainline-tag">📍 主线</span>
             <span className="mainline-text">
               <BoardText text={mainlineText} inline />
             </span>
           </div>
-        )}
+        ) : null}
       </header>
 
       {/* 空状态：干净的 30 秒开场引导 */}
@@ -1828,6 +1545,14 @@ export function AppRoot() {
         </section>
       ) : (
         <>
+          {visibleWarmupSuggestions.length > 0 && (
+            <WarmupReviewCard
+              suggestions={visibleWarmupSuggestions}
+              busy={busy}
+              onStartWarmup={(item) => void handleStartWarmup(item)}
+              onSnoozeWarmup={(items) => void handleSnoozeWarmup(items)}
+            />
+          )}
           {/* 2. 飞书手机收件箱快览（有数据时自动出现） */}
           {feishu.recentItems.length > 0 && (
             <section className="card">
@@ -2051,16 +1776,52 @@ export function AppRoot() {
             <span className="section-title">
               路线图（{state.domainStats?.masteredCount ?? 0}/{activeDomain.nodes.length}）
             </span>
-            <span className="muted tiny">点击展开</span>
+            {selectedConceptName ? (
+              <span className="roadmap-concept-pill">
+                <span>主干：{selectedConceptName}</span>
+                <button
+                  type="button"
+                  className="roadmap-concept-clear"
+                  aria-label="清除概念高亮"
+                  onClick={() => setSelectedConceptId(null)}
+                >
+                  ×
+                </button>
+              </span>
+            ) : (
+              <span className="muted tiny">点击展开</span>
+            )}
           </div>
           <div className="node-list">
             {activeDomain.nodes.map((node) => {
               const isOpen = expandedNodeId === node.id;
+              const parentName = node.parentConceptId
+                ? conceptNameById.get(node.parentConceptId) ?? null
+                : null;
+              const isConceptMatch =
+                selectedConceptId !== null && node.parentConceptId === selectedConceptId;
+              const isConceptDim = selectedConceptId !== null && !isConceptMatch;
               return (
-                <div key={node.id} className="node-item">
+                <div
+                  key={node.id}
+                  className={`node-item ${isConceptMatch ? 'node-concept-match' : ''} ${isConceptDim ? 'node-concept-dim' : ''}`}
+                >
                   <div className="node-row" onClick={() => toggleNode(node)}>
                     <span className={`dot ${statusDotClass(node.status)}`} />
                     <span className="node-title">{node.title}</span>
+                    {node.tier === 'core' && (
+                      <span className="node-tier-core" title="主干核心节点">
+                        主干
+                      </span>
+                    )}
+                    {parentName && (
+                      <span
+                        className="node-concept-tag"
+                        title={`归属主干：${parentName}`}
+                      >
+                        {parentName}
+                      </span>
+                    )}
                     <span className="node-lvl">{node.masteryLevel}/5</span>
                     <button
                       className="mini-btn"
@@ -2083,8 +1844,9 @@ export function AppRoot() {
                             key={lv}
                             className={`lvl-btn ${node.masteryLevel === lv ? 'active' : ''}`}
                             disabled={busy}
-                            onClick={() =>
-                              void mutate(
+                            onClick={async () => {
+                              const wasMastered = node.status === 'mastered';
+                              const res = await mutate(
                                 'app_update_node',
                                 {
                                   domainId: activeDomain.id,
@@ -2094,8 +1856,11 @@ export function AppRoot() {
                                     lv >= 4 ? 'mastered' : lv === 0 ? 'todo' : 'learning',
                                 },
                                 `掌握度 ${lv}/5`
-                              )
-                            }
+                              );
+                              if (res && lv >= 4 && !wasMastered) {
+                                bumpStreak(1);
+                              }
+                            }}
                           >
                             {lv}
                           </button>
@@ -2161,6 +1926,178 @@ export function AppRoot() {
 
       {/* 7. 底部折叠抽屉 */}
       {activeDomain && (
+        <details className="drawer pm-drawer">
+          <summary>
+            <span className="summary-left">
+              <span>📋 考点题库（已打穿 {pmSolved}/{pmTotal}）</span>
+              {pmNeedsReview > 0 && (
+                <span className="badge pm-review-badge">{pmNeedsReview}</span>
+              )}
+              {pmTotal > 0 && pmNeedsReview === 0 && (
+                <span className="badge pm-ok-badge">{pmPercent}%</span>
+              )}
+            </span>
+            <span className="chevron" aria-hidden="true">▾</span>
+          </summary>
+          <div className="drawer-body">
+            {pmTotal > 0 && (
+              <div className="pm-progress-wrap">
+                <div className="pm-progress-track" aria-label={`考点题库覆盖率 ${pmPercent}%`}>
+                  <div
+                    className="pm-progress-fill"
+                    style={{ width: `${Math.max(0, Math.min(100, pmPercent))}%` }}
+                  />
+                </div>
+                <span className="pm-progress-label">覆盖 {pmPercent}%</span>
+              </div>
+            )}
+
+            <div className="pm-filters" role="tablist" aria-label="考点题库筛选">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={problemFilter === 'all'}
+                className={`pm-filter-btn ${problemFilter === 'all' ? 'active' : ''}`}
+                onClick={() => setProblemFilter('all')}
+              >
+                全部 ({pmTotal})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={problemFilter === 'todo'}
+                className={`pm-filter-btn ${problemFilter === 'todo' ? 'active' : ''}`}
+                onClick={() => setProblemFilter('todo')}
+              >
+                待刷 ({pmTodoCount})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={problemFilter === 'needs_review'}
+                className={`pm-filter-btn ${problemFilter === 'needs_review' ? 'active' : ''}`}
+                onClick={() => setProblemFilter('needs_review')}
+              >
+                错题 ({pmNeedsReview})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={problemFilter === 'solved'}
+                className={`pm-filter-btn ${problemFilter === 'solved' ? 'active' : ''}`}
+                onClick={() => setProblemFilter('solved')}
+              >
+                已打穿 ({pmSolved})
+              </button>
+            </div>
+
+            {visibleProblems.length === 0 ? (
+              <div className="pm-empty">
+                <div className="muted">
+                  {pmTotal === 0
+                    ? '还没录入考点题库。发教材习题、划重点、真题或作业照片即可自动入库。'
+                    : '当前筛选下暂无题目。'}
+                </div>
+                {pmTotal === 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() =>
+                      void sendOrCopy(
+                        `请围绕「${activeDomain.name}${nextNode ? ` · ${nextNode.title}` : ''}」整理 3–5 道覆盖核心概念与高频易错点的练习题，调用 save_learning_plan(kind="problem_map", items=[...]) 写入考点题库（不要剧透答案与解析）。`,
+                        '生成本节考点题单'
+                      )
+                    }
+                  >
+                    ✦ 让 AI 生成本节考点题单
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="pm-list">
+                {visibleProblems.map((item) => {
+                  const srcLabel = problemSourceLabel(item.source);
+                  return (
+                    <div
+                      key={item.id}
+                      className={`sub-card pm-card is-${item.status}`}
+                      onClick={() => void handleLoadProblemToBoard(item)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void handleLoadProblemToBoard(item);
+                        }
+                      }}
+                    >
+                      <div className="pm-card-head">
+                        <div className="pm-tags">
+                          <span className={`pm-status-pill is-${item.status}`}>
+                            {problemStatusLabel(item.status)}
+                          </span>
+                          <span className="pm-concept-tag">{item.conceptTag}</span>
+                          {srcLabel && <span className="pm-source-tag">{srcLabel}</span>}
+                        </div>
+                        <span className="pm-attempts">试 {item.attempts} 次</span>
+                      </div>
+                      <div className="pm-title">{item.title}</div>
+                      <BoardText text={item.prompt} className="pm-prompt" />
+                      {item.status === 'needs_review' && item.lastErrorReason && (
+                        <div className="pm-error-reason">
+                          <strong>错因：</strong>
+                          {item.lastErrorReason}
+                        </div>
+                      )}
+                      <div className="pm-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="mini-btn pm-load-btn"
+                          disabled={busy}
+                          onClick={() => void handleLoadProblemToBoard(item)}
+                        >
+                          📌 上黑板
+                        </button>
+                        {item.status === 'solved' ? (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            disabled={busy}
+                            onClick={() => void handleUpdateProblemStatus(item, 'todo')}
+                          >
+                            ↺ 重刷
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn pm-solve-btn"
+                            disabled={busy}
+                            onClick={() => void handleUpdateProblemStatus(item, 'solved')}
+                          >
+                            ✓ 打穿
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="mini-btn pm-del-btn"
+                          disabled={busy}
+                          aria-label="删除这道题"
+                          title="删除这道题"
+                          onClick={() => void handleDeleteProblem(item.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+
+      {activeDomain && (
         <details className="drawer">
           <summary>
             <span>破壁卡 &amp; 术语人话</span>
@@ -2211,6 +2148,7 @@ export function AppRoot() {
               const answered = Boolean(lastAttempt);
               const matchedTricks = getSavedTricksForNode(q.nodeId);
               const draftAns = shortAnswerDrafts[q.id] ?? '';
+              const selectedSelfScore = shortAnswerScores[q.id] ?? 3;
               return (
                 <div key={q.id} className="sub-card quiz-card">
                   <div className="quiz-card-head">
@@ -2222,6 +2160,9 @@ export function AppRoot() {
                         className={`quiz-status-pill ${lastAttempt.isCorrect ? 'is-ok' : 'is-bad'}`}
                       >
                         {lastAttempt.isCorrect ? '已答对' : '待巩固'}
+                        {q.type === 'short-answer' && typeof lastAttempt.selfScore === 'number'
+                          ? ` · ${lastAttempt.selfScore}/5`
+                          : ''}
                       </span>
                     )}
                   </div>
@@ -2240,8 +2181,8 @@ export function AppRoot() {
                             type="button"
                             className={`quiz-option-btn ${isPicked ? (lastAttempt?.isCorrect ? 'is-correct' : 'is-wrong') : ''}`}
                             disabled={busy}
-                            onClick={() =>
-                              void mutate(
+                            onClick={async () => {
+                              const res = await mutate(
                                 'app_submit_quiz_answer',
                                 {
                                   domainId: activeDomain.id,
@@ -2249,8 +2190,9 @@ export function AppRoot() {
                                   userAnswer: choice,
                                 },
                                 '已提交答案'
-                              )
-                            }
+                              );
+                              if (res) bumpStreak(1);
+                            }}
                           >
                             <BoardText text={opt} inline />
                           </button>
@@ -2259,37 +2201,71 @@ export function AppRoot() {
                     </div>
                   )}
                   {q.type === 'short-answer' && (
-                    <div className="note-row">
-                      <input
-                        className="input"
-                        placeholder="先写下你的思路…"
-                        value={draftAns}
-                        onChange={(e) =>
-                          setShortAnswerDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))
-                        }
-                      />
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busy || !draftAns.trim()}
-                        onClick={async () => {
-                          const res = await mutate(
-                            'app_submit_quiz_answer',
-                            {
-                              domainId: activeDomain.id,
-                              quizId: q.id,
-                              userAnswer: draftAns.trim(),
-                              selfScore: 3,
-                            },
-                            '已提交自检'
-                          );
-                          if (res) {
-                            setShortAnswerDrafts((prev) => ({ ...prev, [q.id]: '' }));
+                    <div className="quiz-short-answer">
+                      <div className="note-row">
+                        <input
+                          className="input"
+                          placeholder="先写下你的思路…"
+                          value={draftAns}
+                          onChange={(e) =>
+                            setShortAnswerDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))
                           }
-                        }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy || !draftAns.trim()}
+                          onClick={async () => {
+                            const res = await mutate(
+                              'app_submit_quiz_answer',
+                              {
+                                domainId: activeDomain.id,
+                                quizId: q.id,
+                                userAnswer: draftAns.trim(),
+                                selfScore: selectedSelfScore,
+                              },
+                              `已提交自检（自评 ${selectedSelfScore}/5）`
+                            );
+                            if (res) {
+                              setShortAnswerDrafts((prev) => ({ ...prev, [q.id]: '' }));
+                              bumpStreak(1);
+                            }
+                          }}
+                        >
+                          提交
+                        </button>
+                      </div>
+                      <div
+                        className="quiz-self-score-row"
+                        role="radiogroup"
+                        aria-label="简答题自评分数（0 到 5 分）"
                       >
-                        提交
-                      </button>
+                        <span className="quiz-self-score-label">
+                          自评 {selectedSelfScore}/5 · {SHORT_ANSWER_SCORE_LABELS[selectedSelfScore]}
+                        </span>
+                        <div className="quiz-self-score-btns">
+                          {SHORT_ANSWER_SELF_SCORES.map((score) => {
+                            const tierClass =
+                              score <= 1 ? 'is-tier-low' : score <= 3 ? 'is-tier-mid' : 'is-tier-high';
+                            return (
+                              <button
+                                key={score}
+                                type="button"
+                                role="radio"
+                                aria-checked={selectedSelfScore === score}
+                                title={`${score} 分 · ${SHORT_ANSWER_SCORE_LABELS[score]}`}
+                                className={`quiz-score-btn ${tierClass} ${selectedSelfScore === score ? 'active' : ''}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  setShortAnswerScores((prev) => ({ ...prev, [q.id]: score }))
+                                }
+                              >
+                                {score}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
                   )}
                   {answered && (q.answer || q.explanation) && (
@@ -2430,10 +2406,45 @@ export function AppRoot() {
 
           <div className="status-row">
             <span>飞书手机传图（可选）</span>
-            <span className={`status-pill ${feishu.enabled ? 'status-on' : 'status-off'}`}>
-              {feishu.enabled ? `已启用 · ${feishu.itemCount} 条` : '未配置'}
+            <span
+              className={`status-pill ${feishu.enabled ? 'status-on' : 'status-off'}`}
+              title={feishu.lastError || undefined}
+            >
+              {feishu.enabled
+                ? `已启用 · ${feishu.itemCount} 条`
+                : feishu.configured
+                  ? feishu.lastError
+                    ? '已配置 · 连接异常'
+                    : '已配置 · 连接未就绪'
+                  : '未配置'}
             </span>
           </div>
+          {!feishu.configured && (
+            <div className="feishu-guide-hint">
+              <div>
+                可选增强：配置{' '}
+                <code>~/.gemini/antigravity/plugin_data/enkyklios/feishu.json</code>（或{' '}
+                <code>FEISHU_APP_ID</code> / <code>FEISHU_APP_SECRET</code>），通过长连接零公网 IP 手机拍照传题。详见{' '}
+                <code>docs/feishu-setup.md</code>。
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(
+                      '{\n  "appId": "cli_xxxxx",\n  "appSecret": "xxxxx"\n}\n'
+                    );
+                    notify('已复制 feishu.json 配置模板');
+                  } catch {
+                    notify('复制失败，请参考 docs/feishu-setup.md');
+                  }
+                }}
+              >
+                复制 feishu.json 模板
+              </button>
+            </div>
+          )}
 
           <div className="detail-actions">
             <button

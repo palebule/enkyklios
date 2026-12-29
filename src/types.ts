@@ -59,6 +59,7 @@ export interface LearnerProfile {
   activeTemplate: MethodologyTemplate;
   knowledgeTypeWeights: KnowledgeTypeWeights;
   focusProfile: FocusProfile;
+  sprintMode?: boolean;
   profileProposals: ProfileProposal[];
 }
 
@@ -133,20 +134,42 @@ export type StageKind =
 
 export type NodeStatus = 'todo' | 'learning' | 'mastered' | 'needs-review';
 export type DifficultyKind = 'easy-once-seen' | 'core-hard';
+export type NodeTier = 'core' | 'derived';
+
+export interface ConceptRelation {
+  to: string;
+  label: string;
+}
+
+export interface CoreConcept {
+  id: string;
+  name: string;
+  summary: string;
+  relations?: ConceptRelation[];
+}
+
+export interface ConceptMap {
+  oneLiner: string;
+  coreConcepts: CoreConcept[];
+  updatedAt: string;
+}
 
 export interface RoadmapNode {
   id: string;
   title: string;
   phase: number;
   stageKind: StageKind;
+  tier?: NodeTier;
+  parentConceptId?: string;
   parentId?: string;
   dependsOn: string[];
   status: NodeStatus;
   masteryLevel: number; // 0..5
   difficultyKind: DifficultyKind;
-  reviewIntervalDays: number;
+  reviewIntervalDays?: number;
   ease: number;
   nextReviewAt?: string;
+  lastReviewedAt?: string;
   notes: string;
   summary?: string;
   updatedAt?: string;
@@ -237,6 +260,7 @@ export interface StrategyOverride {
 }
 
 export interface BoardProblem {
+  problemId?: string;
   title: string;
   stem: string;
   constants?: string[];
@@ -258,6 +282,15 @@ export type BoardNoteKind = 'formula' | 'concept' | 'step' | 'warning' | 'trick'
 export type TrickKind = 'mnemonic' | 'analogy' | 'shortcut' | 'pitfall';
 export type TrickStatus = 'saved' | 'draft';
 
+export interface BoardVideoRef {
+  bvid: string;
+  page?: number;
+  startSec: number;
+  endSec?: number;
+  title?: string;
+  author?: string;
+}
+
 export interface TrickCard {
   id: string;
   nodeId?: string;
@@ -269,8 +302,64 @@ export interface TrickCard {
   source?: string;
   pinned?: boolean;
   status?: TrickStatus;
+  videoRef?: BoardVideoRef;
   createdAt: string;
   updatedAt: string;
+}
+
+export type ProblemSource = 'textbook' | 'past_exam' | 'homework' | 'video' | 'ai';
+export type ProblemStatus = 'todo' | 'in_progress' | 'solved' | 'needs_review';
+
+export interface ProblemMapItem {
+  id: string;
+  nodeId?: string;
+  conceptTag: string;
+  title: string;
+  source?: ProblemSource;
+  prompt: string;
+  status: ProblemStatus;
+  attempts: number;
+  lastErrorReason?: string;
+  nextReviewAt?: string;
+  reviewIntervalDays?: number;
+  lastReviewedAt?: string;
+  updatedAt: string;
+}
+
+export type WarmupTargetKind = 'problem' | 'node';
+
+export interface WarmupSuggestion {
+  id: string;
+  targetKind: WarmupTargetKind;
+  targetId: string;
+  nodeId?: string;
+  title: string;
+  promptSummary: string;
+  conceptTag?: string;
+  relationReason: 'active-prerequisite' | 'active-concept' | 'past-slip' | 'gentle-refresh';
+  reasonLabel: string;
+  trickTitle?: string;
+  trickOneLiner?: string;
+}
+
+export interface ProblemCoverageSummary {
+  total: number;
+  solved: number;
+  needsReview: number;
+  nextRecommended?: {
+    id: string;
+    conceptTag: string;
+    title: string;
+  };
+}
+
+export interface PracticeCue {
+  shouldPractice: boolean;
+  reason?: string;
+  targetNodeId?: string;
+  targetNodeTitle?: string;
+  recommendedProblemId?: string;
+  recommendedProblemTitle?: string;
 }
 
 export interface ResearchCue {
@@ -303,6 +392,7 @@ export interface BoardNote {
   title?: string;
   content: string;
   kind?: BoardNoteKind;
+  videoRef?: BoardVideoRef;
   createdAt: string;
 }
 
@@ -347,6 +437,8 @@ export interface FeishuStatus {
   enabled: boolean;
   itemCount: number;
   recentItems: InboxPreviewItem[];
+  started?: boolean;
+  lastError?: string | null;
 }
 
 export interface TimeCapsule {
@@ -369,6 +461,7 @@ export interface LearningDomain {
   strategyOverride?: StrategyOverride;
   barrierMap: BarrierMap;
   firstPrinciples: FirstPrinciple[];
+  conceptMap?: ConceptMap;
   nodes: RoadmapNode[];
   drills: PracticeDrill[];
   quizzes: QuizQuestion[];
@@ -377,6 +470,7 @@ export interface LearningDomain {
   teachingBoard?: TeachingBoard;
   boardHistory?: TeachingBoardSnapshot[];
   tricks?: TrickCard[];
+  problemMap?: ProblemMapItem[];
   lastInboxAckAt?: string;
 }
 
