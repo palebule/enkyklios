@@ -11,6 +11,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import util from 'node:util';
+import pkg from '../package.json' with { type: 'json' };
 import { StoreManager } from './store.ts';
 import { maybeStartFeishuBridge, stopFeishuBridge } from './feishu-bridge.ts';
 import { startDataWatchers } from './watcher.ts';
@@ -70,7 +71,7 @@ async function main() {
   const server = new Server(
     {
       name: 'enkyklios',
-      version: '1.0.0',
+      version: pkg.version,
     },
     {
       capabilities: {
