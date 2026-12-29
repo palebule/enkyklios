@@ -65,71 +65,66 @@ const ERROR_REASON_ENUM: ErrorReason[] = [
 
 const VIDEO_REF_SCHEMA = {
   type: 'object',
-  description: '可选：关联的 B 站原片空降定位（点击胶囊直接打开对应分 P 与时间戳）',
+  description: '关联 B 站原片空降定位',
   properties: {
-    bvid: { type: 'string' },
-    page: { type: 'number' },
-    startSec: { type: 'number' },
-    endSec: { type: 'number' },
-    title: { type: 'string' },
-    author: { type: 'string' },
+    bvid: { type: 'string', pattern: '^BV[0-9A-Za-z]{10}$', maxLength: 16 },
+    page: { type: 'number', minimum: 1, maximum: 500 },
+    startSec: { type: 'number', minimum: 0 },
+    endSec: { type: 'number', minimum: 0 },
+    title: { type: 'string', maxLength: 120 },
+    author: { type: 'string', maxLength: 60 },
   },
   required: ['bvid', 'startSec'],
+};
+
+const BOARD_NOTE_ITEM_SCHEMA = {
+  type: 'object',
+  properties: {
+    title: { type: 'string', maxLength: 60 },
+    content: { type: 'string', maxLength: 2000 },
+    kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning', 'trick'] },
+    videoRef: VIDEO_REF_SCHEMA,
+  },
+  required: ['content'],
 };
 
 const BOARD_UPDATE_SCHEMA = {
   type: 'object',
   description:
-    '实时同步侧边栏「独立大黑板」专属页面（支持黑板/笔记纸切换与历史板书翻页，与学习工作台分离）——像真老师写黑板一样精炼清晰！讲新概念优先写 1 块 kind="trick"（人话+口诀+边界）。所有数学/化学公式与矩阵必须使用标准 LaTeX（行内 `$...$`，块级矩阵/推导 `$$...$$`），严禁写 `[[1,1],[0,-1]]` 或手敲空格对齐的纯文本矩阵。用 `**加粗**` 标关键词，每屏保持 2-4 块核心板书。',
+    '同步侧边栏独立大黑板：每屏 2–4 块，`**加粗**` 标关键词，公式/矩阵一律标准 LaTeX（`$...$`/`$$...$$`）。',
   properties: {
-    mainlineGoal: { type: 'string', description: '当前主线目标（一句话）' },
-    mainlineNodeId: { type: 'string', description: '当前主线对应的节点 ID' },
+    mainlineGoal: { type: 'string', maxLength: 120 },
+    mainlineNodeId: { type: 'string', maxLength: 80 },
     notes: {
       type: 'array',
-      description: '整批替换当前黑板板书要点（最多保留最近 6 条，最适合每步更新黑板）',
-      items: {
-        type: 'object',
-        properties: {
-          title: { type: 'string' },
-          content: { type: 'string' },
-          kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning', 'trick'] },
-          videoRef: VIDEO_REF_SCHEMA,
-        },
-        required: ['content'],
-      },
+      maxItems: 6,
+      description: '整批替换当前板书（最多 6 块，自动归档旧页）',
+      items: BOARD_NOTE_ITEM_SCHEMA,
     },
     addNote: {
-      type: 'object',
-      description: '向黑板追加一条板书要点（最多保留最近 6 条）',
-      properties: {
-        title: { type: 'string' },
-        content: { type: 'string' },
-        kind: { type: 'string', enum: ['formula', 'concept', 'step', 'warning', 'trick'] },
-        videoRef: VIDEO_REF_SCHEMA,
-      },
-      required: ['content'],
+      ...BOARD_NOTE_ITEM_SCHEMA,
+      description: '追加单条板书',
     },
     clearNotes: { type: 'boolean' },
     activeProblem: {
       type: 'object',
-      description: '当前正在讲解的题目卡片',
+      description: '当前例题卡片（防剧透，仅传题干与进度）',
       properties: {
-        problemId: { type: 'string' },
-        title: { type: 'string' },
-        stem: { type: 'string' },
-        constants: { type: 'array', items: { type: 'string' } },
-        currentStep: { type: 'string' },
+        problemId: { type: 'string', maxLength: 80 },
+        title: { type: 'string', maxLength: 100 },
+        stem: { type: 'string', maxLength: 2000 },
+        constants: { type: 'array', maxItems: 12, items: { type: 'string', maxLength: 120 } },
+        currentStep: { type: 'string', maxLength: 200 },
       },
       required: ['stem'],
     },
     addVisual: {
       type: 'object',
-      description:
-        '向独立大黑板追加一张本地图示（自动去重并最多保留最近 12 张，支持灯箱放大与历史回看；也可直接保存到 dataDir/visuals/ 由 MCP Server 自动监听贴图）',
+      description: '追加本地图示（最多保留 12 张）',
       properties: {
-        title: { type: 'string' },
-        imagePath: { type: 'string' },
-        caption: { type: 'string' },
+        title: { type: 'string', maxLength: 80 },
+        imagePath: { type: 'string', maxLength: 500 },
+        caption: { type: 'string', maxLength: 200 },
       },
       required: ['title', 'imagePath'],
     },
@@ -147,15 +142,14 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'open_enkyklios',
     title: 'Enkyklios',
     description:
-      '写板书并自动唤起/刷新侧边栏「Enkyklios」独立大黑板专属页面（aux_pane，默认展示大黑板，支持黑板/笔记纸切换与历史板书翻页，与学习工作台分离）。开场进入学习、或涉及讲新概念、列公式、推步骤、标易错点、讲例题时，主动调用 open_enkyklios(boardUpdate=...) 一步完成写板书与唤起/刷新。覆盖/清空板书会自动存档；visuals/ 与 inbox/images/ 新图片会由 MCP Server 自动监听入板（最多保留最近 12 张）。空参数返回当前学习概览。',
+      '写板书并唤起/刷新侧边栏「Enkyklios」独立大黑板（aux_pane）；空参数返回学习概览。',
     inputSchema: {
       type: 'object',
       properties: {
-        domainId: { type: 'string', description: '可选：指定要展示或写入板书的学习领域 ID' },
+        domainId: { type: 'string', maxLength: 80 },
         tab: {
           type: 'string',
           enum: ['roadmap', 'practice', 'profile'],
-          description: '可选：兼容旧参数的视图提示',
         },
         boardUpdate: BOARD_UPDATE_SCHEMA,
       },
@@ -175,14 +169,14 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'get_learning_context',
     title: '读取学习上下文',
     description:
-      '按需读取学习画像（含 focusProfile、sprintMode 极速专注模式及回复精简约束 sprintModeHint、待确认建议）、最新注意力分与 4 档策略、断点快照 resumeSnapshot、当前领域 conceptMap.oneLiner 与当前节点所属 parentConcept、破壁卡、路线图摘要、考点题库覆盖摘要 problemCoverage / 刷题提醒 practiceCue 与待复习薄弱点。开场或切换节点前先调用以对齐上下文，对齐后即可主动调用 open_enkyklios(boardUpdate=...) 同步侧边栏独立大黑板。严格防剧透：不返回测验标准答案与解析。',
+      '读取画像、注意力策略、断点、路线图、题库覆盖与动态行动提示（actionCue/*Hint）；严格防剧透。',
     inputSchema: {
       type: 'object',
       properties: {
-        domainId: { type: 'string', description: '可选：指定领域 ID，默认读取当前激活领域' },
-        includeBarrierMap: { type: 'boolean', description: '是否包含破壁卡（默认 true）' },
-        includeRoadmap: { type: 'boolean', description: '是否包含路线图节点（默认 true）' },
-        includeQuizMeta: { type: 'boolean', description: '是否包含无答案的测验题摘要（默认 true）' },
+        domainId: { type: 'string', maxLength: 80 },
+        includeBarrierMap: { type: 'boolean' },
+        includeRoadmap: { type: 'boolean' },
+        includeQuizMeta: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -191,31 +185,31 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'save_learning_plan',
     title: '保存学习规划',
     description:
-      '统一规划写入工具：按 kind 分发创建/切换领域（domain，支持可选 conceptMap）、写入或更新「一句话主线 + 5–10 核心概念关系图谱」（concept_map）、写入破壁卡+第一性原理+阶段路线图（decomposition，节点支持 tier / parentConceptId）、批量写入测验题（quiz）、写入辅助训练卡（drill）、写入技巧/口诀卡（trick）、批量写入/合并考点题库覆盖清单（problem_map，按 conceptTag + title 去重，严禁含答案解析）。',
+      '按 kind 写入规划：domain / concept_map / decomposition / quiz / drill / trick / problem_map（自动去重并剥离剧透）。',
     inputSchema: {
       type: 'object',
       properties: {
         kind: {
           type: 'string',
           enum: ['domain', 'concept_map', 'decomposition', 'quiz', 'drill', 'trick', 'problem_map'],
-          description: '写入类型',
         },
-        domainId: { type: 'string', description: '可选：目标领域 ID，默认当前激活领域' },
+        domainId: { type: 'string', maxLength: 80 },
         items: {
           type: 'array',
-          description: 'kind="problem_map" 时可直接传入考点题库列表（按 conceptTag + title 去重，严禁含标准答案/解析）',
+          maxItems: 40,
+          description: 'kind="problem_map" 时的题库列表',
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string' },
-              nodeId: { type: 'string' },
-              conceptTag: { type: 'string' },
-              title: { type: 'string' },
+              id: { type: 'string', maxLength: 80 },
+              nodeId: { type: 'string', maxLength: 80 },
+              conceptTag: { type: 'string', maxLength: 60 },
+              title: { type: 'string', maxLength: 120 },
               source: {
                 type: 'string',
                 enum: ['textbook', 'past_exam', 'homework', 'video', 'ai'],
               },
-              prompt: { type: 'string' },
+              prompt: { type: 'string', maxLength: 2000 },
               status: {
                 type: 'string',
                 enum: ['todo', 'in_progress', 'solved', 'needs_review'],
@@ -227,7 +221,7 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
         payload: {
           type: 'object',
           description:
-            '结构化内容：domain={name,icon?,goal?,archetype,secondaryArchetypes?,conceptMap?}; concept_map={oneLiner,coreConcepts:[{id,name,summary,relations?:[{to,label}]}]}; decomposition={conceptMap?,barrierMap?,firstPrinciples?,nodes?:[{...,tier?:"core"|"derived",parentConceptId?}],replaceNodes?}; quiz={questions:[{type,nodeId,question,options?,answer,explanation}]}; drill={drills:[{nodeId,title,targetSkill,steps,setsOrDuration,regression,progression,selfCheckRubric}]}; trick={tricks:[{nodeId?,kind?,title,oneLiner,detail?,boundary?,source?,pinned?}]}; problem_map={items:[{id?,nodeId?,conceptTag,title,source?,prompt,status?}]}',
+            'domain={name,icon?,goal?,archetype,conceptMap?}; concept_map={oneLiner,coreConcepts}; decomposition={conceptMap?,barrierMap?,firstPrinciples?,nodes?,replaceNodes?}; quiz={questions}; drill={drills}; trick={tricks}; problem_map={items}',
         },
       },
       required: ['kind'],
@@ -238,113 +232,98 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
     name: 'commit_learning_update',
     title: '提交学习落库',
     description:
-      '统一落库工具：负责提交节点进度、学习复盘、注意力样本、断点快照、pending 画像建议与首次建档；也支持在落库时附带 boardUpdate 同步侧边栏独立大黑板。日常讲课写板书与每张 matplotlib 出图优先直接调用 open_enkyklios(boardUpdate=...)（一步完成写板书并自动唤起/刷新独立大黑板）。',
+      '落库节点进度、题库状态、口诀、复盘、注意力、断点、待确认画像建议（profileProposal）及首次建档（仅未建档时生效）。',
     inputSchema: {
       type: 'object',
       properties: {
-        domainId: { type: 'string', description: '可选：目标领域 ID，默认当前激活领域' },
+        domainId: { type: 'string', maxLength: 80 },
         nodeUpdates: {
           type: 'array',
-          description:
-            '可选：批量更新节点掌握度/状态/笔记（nodeId 未命中时可按 title 模糊匹配；autoCreateIfMissing=true 时自动创建新节点并切换为当前活跃节点）',
+          maxItems: 30,
+          description: '批量更新节点（支持 title 模糊匹配及 autoCreateIfMissing 自动建节点）',
           items: {
             type: 'object',
             properties: {
-              nodeId: {
-                type: 'string',
-                description: '目标节点 ID（不存在时可配合 title 模糊匹配或 autoCreateIfMissing 自动创建）',
-              },
-              title: { type: 'string', description: '可选：节点标题，用于 nodeId 未命中时模糊匹配或新建节点' },
-              phase: { type: 'number', description: '可选：新建节点所属阶段（默认延续当前最大阶段）' },
+              nodeId: { type: 'string', maxLength: 80 },
+              title: { type: 'string', maxLength: 120 },
+              phase: { type: 'number', minimum: 1, maximum: 20 },
               stageKind: {
                 type: 'string',
                 enum: ['intuition', 'model', 'principle', 'formal', 'edge-case', 'drill'],
-                description: '可选：新建节点阶段类型（默认 formal）',
               },
               tier: {
                 type: 'string',
                 enum: ['core', 'derived'],
-                description: '可选：节点层级（core=主干核心 / derived=衍生细碎知识点）',
               },
-              parentConceptId: {
-                type: 'string',
-                description: '可选：该节点归属的 conceptMap 核心概念 ID',
-              },
+              parentConceptId: { type: 'string', maxLength: 80 },
               difficultyKind: {
                 type: 'string',
                 enum: ['easy-once-seen', 'core-hard'],
-                description: '可选：新建节点难度类型（默认 core-hard）',
               },
-              autoCreateIfMissing: {
-                type: 'boolean',
-                description: '可选：当 nodeId 与 title 均未匹配到已有节点时，自动创建新节点并切换为当前活跃节点',
-              },
+              autoCreateIfMissing: { type: 'boolean' },
               masteryLevel: { type: 'number', minimum: 0, maximum: 5 },
               status: { type: 'string', enum: ['todo', 'learning', 'mastered', 'needs-review'] },
-              notes: { type: 'string' },
+              notes: { type: 'string', maxLength: 1000 },
             },
           },
         },
         session: {
           type: 'object',
-          description: '可选：写入一条学习复盘记录',
           properties: {
-            durationMinutes: { type: 'number' },
-            nodeIds: { type: 'array', items: { type: 'string' } },
-            takeaways: { type: 'array', items: { type: 'string' } },
-            stuckPoints: { type: 'array', items: { type: 'string' } },
-            nextRecommendation: { type: 'string' },
+            durationMinutes: { type: 'number', minimum: 1, maximum: 480 },
+            nodeIds: { type: 'array', maxItems: 30, items: { type: 'string', maxLength: 80 } },
+            takeaways: { type: 'array', maxItems: 10, items: { type: 'string', maxLength: 300 } },
+            stuckPoints: { type: 'array', maxItems: 10, items: { type: 'string', maxLength: 300 } },
+            nextRecommendation: { type: 'string', maxLength: 300 },
           },
         },
         attentionSample: {
           type: 'object',
-          description: '可选：记录一条 1-10 分注意力样本',
           properties: {
             score: { type: 'number', minimum: 1, maximum: 10 },
             trigger: { type: 'string', enum: TRIGGER_ENUM },
-            nodeId: { type: 'string' },
-            elapsedMinutes: { type: 'number' },
+            nodeId: { type: 'string', maxLength: 80 },
+            elapsedMinutes: { type: 'number', minimum: 0, maximum: 480 },
             difficultyKind: { type: 'string', enum: ['easy-once-seen', 'core-hard'] },
-            note: { type: 'string' },
+            note: { type: 'string', maxLength: 300 },
           },
           required: ['score'],
         },
         resumeSnapshot: {
           type: 'object',
-          description: '可选：保存打断前 10 秒断点快照',
           properties: {
-            nodeId: { type: 'string' },
-            stuckAt: { type: 'string' },
-            nextStep: { type: 'string' },
+            nodeId: { type: 'string', maxLength: 80 },
+            stuckAt: { type: 'string', maxLength: 300 },
+            nextStep: { type: 'string', maxLength: 300 },
           },
           required: ['stuckAt', 'nextStep'],
         },
-        clearResumeSnapshot: { type: 'boolean', description: '可选：清除现有断点快照' },
+        clearResumeSnapshot: { type: 'boolean' },
         profileProposal: {
           type: 'object',
-          description: '可选：向用户提交待审批画像调整建议（状态固定为 pending）',
+          description: '提交待审批画像建议（固定 pending）',
           properties: {
-            field: { type: 'string', description: '如 focusProfile.focusBlockMinutes' },
+            field: { type: 'string', maxLength: 80 },
             suggestedValue: {},
-            reason: { type: 'string' },
-            evidence: { type: 'string' },
+            reason: { type: 'string', maxLength: 300 },
+            evidence: { type: 'string', maxLength: 400 },
           },
           required: ['reason', 'evidence'],
         },
         boardUpdate: BOARD_UPDATE_SCHEMA,
         trickAdditions: {
           type: 'array',
-          description: '可选：追加去重后的技巧/口诀卡（自动以 status="saved" 写入领域 tricks）',
+          maxItems: 10,
           items: {
             type: 'object',
             properties: {
-              nodeId: { type: 'string' },
+              nodeId: { type: 'string', maxLength: 80 },
               kind: { type: 'string', enum: ['mnemonic', 'analogy', 'shortcut', 'pitfall'] },
-              title: { type: 'string' },
-              oneLiner: { type: 'string' },
-              detail: { type: 'string' },
-              boundary: { type: 'string' },
-              source: { type: 'string' },
+              title: { type: 'string', maxLength: 80 },
+              oneLiner: { type: 'string', maxLength: 400 },
+              detail: { type: 'string', maxLength: 800 },
+              boundary: { type: 'string', maxLength: 300 },
+              source: { type: 'string', maxLength: 120 },
               pinned: { type: 'boolean' },
               videoRef: VIDEO_REF_SCHEMA,
             },
@@ -353,27 +332,26 @@ export const TOOL_DEFINITIONS: ToolDef[] = [
         },
         problemUpdates: {
           type: 'array',
-          description:
-            '可选：批量更新考点题库做题状态与错因（isCorrect=true 自动标 solved；isCorrect=false 或传 errorReason 自动标 needs_review）',
+          maxItems: 30,
           items: {
             type: 'object',
             properties: {
-              id: { type: 'string', description: '考点题库条目 ID' },
-              title: { type: 'string', description: '可选：id 未命中时按标题精确匹配' },
+              id: { type: 'string', maxLength: 80 },
+              title: { type: 'string', maxLength: 120 },
               status: {
                 type: 'string',
                 enum: ['todo', 'in_progress', 'solved', 'needs_review'],
               },
-              isCorrect: { type: 'boolean', description: '可选：做对自动标 solved，做错自动标 needs_review' },
-              errorReason: { type: 'string', description: '可选：错因记录' },
-              incrementAttempts: { type: 'boolean', description: '可选：是否累加尝试次数' },
+              isCorrect: { type: 'boolean' },
+              errorReason: { type: 'string', maxLength: 200 },
+              incrementAttempts: { type: 'boolean' },
             },
             required: ['id'],
           },
         },
         initialOnboarding: {
           type: 'object',
-          description: '仅当 profile.onboarded === false 时生效的首次建档数据；已建档后会被忽略并提示改用 profileProposal。',
+          description: '仅 profile.onboarded===false 时生效；已建档将被服务端拒绝。',
         },
       },
       additionalProperties: false,

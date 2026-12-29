@@ -24,6 +24,7 @@ import type {
   TrickCard,
 } from '../types.ts';
 import { applyProfileFieldUpdate, evaluateAttention } from '../analytics.ts';
+import { stripSpoilerFromPrompt } from './bookkeeping.ts';
 import {
   findFuzzyNodeByTitle,
   genId,
@@ -873,8 +874,8 @@ export function saveLearningPlanInStore(store: AppStore, args: SaveLearningPlanA
       const conceptTag = typeof raw.conceptTag === 'string' ? raw.conceptTag.trim() : '';
       const title = typeof raw.title === 'string' ? raw.title.trim() : '';
       if (!conceptTag || !title) continue;
-      const promptText =
-        typeof raw.prompt === 'string' && raw.prompt.trim() ? raw.prompt.trim() : title;
+      const rawPrompt = typeof raw.prompt === 'string' ? stripSpoilerFromPrompt(raw.prompt) : '';
+      const promptText = rawPrompt || title;
       const nodeId =
         typeof raw.nodeId === 'string' && raw.nodeId.trim() ? raw.nodeId.trim() : undefined;
       const source = normalizeProblemSource(raw.source);
@@ -888,9 +889,7 @@ export function saveLearningPlanInStore(store: AppStore, args: SaveLearningPlanA
         const prev = existing[matchIdx];
         const updated: ProblemMapItem = {
           ...prev,
-          ...(raw.prompt && typeof raw.prompt === 'string' && raw.prompt.trim()
-            ? { prompt: promptText }
-            : {}),
+          ...(rawPrompt ? { prompt: rawPrompt } : {}),
           ...(nodeId ? { nodeId } : {}),
           ...(source ? { source } : {}),
           updatedAt: nowIso,
@@ -1087,10 +1086,11 @@ export function loadProblemToBoardInStore(
     if (nodeTitle) constants.push(`节点：${nodeTitle}`);
   }
 
+  const cleanStem = stripSpoilerFromPrompt(updatedItem.prompt) || updatedItem.title;
   const activeProblem: BoardProblem = {
     problemId: updatedItem.id,
     title: `${updatedItem.conceptTag} · ${updatedItem.title}`,
-    stem: updatedItem.prompt,
+    stem: cleanStem,
     constants,
     ...(updatedItem.status === 'needs_review' && updatedItem.lastErrorReason
       ? { currentStep: `上次错因：${updatedItem.lastErrorReason}` }

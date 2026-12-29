@@ -143,6 +143,7 @@ export function commitLearningUpdateInStore(store: AppStore, args: CommitLearnin
       store.profile.onboarded = true;
       summary.onboardingApplied = true;
     } else {
+      summary.onboardingRejected = true;
       warnings.push('已拒绝静默修改核心画像：用户已完成建档，请改用 profileProposal 提交待确认建议。');
     }
   }

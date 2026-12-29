@@ -6,6 +6,7 @@ import type {
   ProblemMapItem,
   RoadmapNode,
 } from '../types.ts';
+import { MAX_BOARD_NOTES } from './board.ts';
 import { genId, normalizeNodeTitle, normalizeVideoRef } from './helpers.ts';
 import { onSolvedOrMastered } from './warmup.ts';
 
@@ -16,6 +17,16 @@ const VALID_BOARD_NOTE_KINDS = new Set<BoardNoteKind>([
   'warning',
   'trick',
 ]);
+
+const MAX_BOARD_NOTE_TITLE_LEN = 80;
+const PLAIN_TEXT_MATRIX_RE = /\[\s*\[[^\[\]]+,[^\[\]]+\]\s*,\s*\[[^\[\]]+,[^\[\]]+\]/;
+
+function hasPlainTextMatrixOutsideLatex(text: string): boolean {
+  const withoutLatex = text
+    .replace(/\$\$[\s\S]*?\$\$/g, ' ')
+    .replace(/\$[^$\n]+?\$/g, ' ');
+  return PLAIN_TEXT_MATRIX_RE.test(withoutLatex);
+}
 
 export interface BoardNoteInput {
   title?: string;
@@ -88,13 +99,24 @@ function sanitizeNoteItem(raw: unknown, warnings: string[], label: string): Boar
   const obj = parsed.value;
   const content = typeof obj.content === 'string' ? obj.content.trim() : '';
   if (!content) {
+    warnings.push(`boardUpdate.${label} 缺少有效 content，已跳过。`);
     return null;
   }
-  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : undefined;
-  const kind =
-    typeof obj.kind === 'string' && VALID_BOARD_NOTE_KINDS.has(obj.kind as BoardNoteKind)
-      ? (obj.kind as BoardNoteKind)
-      : undefined;
+  const rawTitle = typeof obj.title === 'string' ? obj.title.trim() : '';
+  const title = rawTitle ? rawTitle.slice(0, MAX_BOARD_NOTE_TITLE_LEN) : undefined;
+  let kind: BoardNoteKind | undefined;
+  if (obj.kind !== undefined && obj.kind !== null) {
+    if (typeof obj.kind === 'string' && VALID_BOARD_NOTE_KINDS.has(obj.kind as BoardNoteKind)) {
+      kind = obj.kind as BoardNoteKind;
+    } else {
+      kind = 'concept';
+      warnings.push(`boardUpdate.${label}.kind "${String(obj.kind)}" 无效，已规范为 "concept"。`);
+    }
+  }
+
+  if (hasPlainTextMatrixOutsideLatex(content)) {
+    warnings.push(`boardUpdate.${label} 含疑似纯文本矩阵，请改用标准 LaTeX（$$\\begin{bmatrix}...\\end{bmatrix}$$）。`);
+  }
 
   let videoRef: BoardVideoRef | undefined;
   if (obj.videoRef !== undefined && obj.videoRef !== null) {
@@ -102,6 +124,9 @@ function sanitizeNoteItem(raw: unknown, warnings: string[], label: string): Boar
       typeof obj.videoRef === 'string' ? tryParseJsonValue(obj.videoRef) : { ok: true as const, value: obj.videoRef };
     if (rawVideoRef.ok) {
       videoRef = normalizeVideoRef(rawVideoRef.value);
+      if (!videoRef) {
+        warnings.push(`boardUpdate.${label}.videoRef 无效（需合法 BV 号与非负 startSec），已忽略。`);
+      }
     } else {
       warnings.push(`boardUpdate.${label}.videoRef JSON 格式无效，已忽略。`);
     }
@@ -125,7 +150,8 @@ function sanitizeActiveProblem(
     return undefined;
   }
   const obj = parsed.value;
-  const stem = typeof obj.stem === 'string' ? obj.stem.trim() : '';
+  const rawStem = typeof obj.stem === 'string' ? obj.stem.trim() : '';
+  const stem = stripSpoilerFromPrompt(rawStem);
   if (!stem) {
     warnings.push('boardUpdate.activeProblem 缺少有效 stem，已跳过。');
     return undefined;
@@ -235,7 +261,12 @@ export function parseBoardUpdateInput(raw: unknown): {
         const note = sanitizeNoteItem(item, warnings, 'notes');
         if (note) cleanedNotes.push(note);
       }
-      out.notes = cleanedNotes;
+      if (cleanedNotes.length > MAX_BOARD_NOTES) {
+        warnings.push(
+          `boardUpdate.notes 超过单页上限（${MAX_BOARD_NOTES} 块），已自动保留最新 ${MAX_BOARD_NOTES} 块。`
+        );
+      }
+      out.notes = cleanedNotes.slice(-MAX_BOARD_NOTES);
     } else {
       warnings.push('boardUpdate.notes 格式无效（需为数组或合法 JSON 数组字符串），已跳过。');
     }

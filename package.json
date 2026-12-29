@@ -30,7 +30,7 @@
     "build:ui": "vite build",
     "build": "npm run build:server && npm run build:bili-cli && npm run build:hook && npm run build:ui",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node --test test/store.test.ts test/bili-ingest.test.ts test/feishu-bridge.test.ts test/ui-helpers.test.ts",
+    "test:unit": "node --test test/store.test.ts test/bili-ingest.test.ts test/feishu-bridge.test.ts test/ui-helpers.test.ts test/guardrails.test.ts",
     "test:smoke": "node --test test/mcp-smoke.test.mjs",
     "test": "npm run test:unit && npm run test:smoke",
     "link:plugin": "ln -sfn \"$(pwd)\" \"$HOME/.gemini/config/plugins/enkyklios\""

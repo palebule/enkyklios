@@ -23,7 +23,7 @@ import {
   resolveLegacyInboxPath,
   stripBoardDataUrls,
 } from './board.ts';
-import { computeBookkeepingHint } from './bookkeeping.ts';
+import { computeBookkeepingHint, stripSpoilerFromPrompt } from './bookkeeping.ts';
 import { sortTricksByPriority } from './helpers.ts';
 import { computePracticeCue, computeProblemCoverage } from './problem-map.ts';
 import { computeWarmupSuggestions } from './warmup.ts';
@@ -239,6 +239,7 @@ export function buildModelContextFromStore(
     };
   });
 
+  const boardStatus = computeBoardStatusForDomain(dataDir, targetDomain, now);
   const sprintMode = Boolean(store.profile.sprintMode);
   const context: Record<string, unknown> = {
     profile: {
@@ -266,10 +267,15 @@ export function buildModelContextFromStore(
         }
       : {}),
     timeCapsules: buildTimeCapsules(targetDomain, globalStats.latestAttention?.score ?? null),
-    boardStatus: computeBoardStatusForDomain(dataDir, targetDomain, now),
+    boardStatus,
     domains: domainSummaries,
     activeDomain: null,
   };
+
+  const actionCues: string[] = [];
+  if (boardStatus.pendingInboxCount > 0) {
+    actionCues.push('飞书收件箱有新图，优先 read_file 审题并同步大黑板。');
+  }
 
   if (targetDomain) {
     const stats = computeDomainStats(targetDomain, globalStats.latestAttention?.score ?? null, now);
@@ -358,6 +364,47 @@ export function buildModelContextFromStore(
     if (bookkeepingHint) {
       context.bookkeepingHint = bookkeepingHint;
     }
+
+    if (boardStatus.state === 'empty' || boardStatus.state === 'stale') {
+      actionCues.push('大黑板为空或已过时，开讲时调用 open_enkyklios(boardUpdate=...) 同步。');
+    }
+    if (practiceCue.shouldPractice) {
+      actionCues.push('本节概念已讲但题库未练，立刻切入做题验证，不再空讲。');
+    }
+    if (researchCue.shouldSearch) {
+      actionCues.push(
+        biliDigest
+          ? '已缓存 biliDigest，优先提炼口诀以 kind="trick" 上板。'
+          : '当前难点无口诀，用 Enkyklios B 站 CLI 或 search_web 查名师口诀验算边界后上板。'
+      );
+    }
+
+    const sanitizedBoard = stripBoardDataUrls(targetDomain.teachingBoard);
+    const modelBoard = sanitizedBoard
+      ? {
+          ...sanitizedBoard,
+          ...(sanitizedBoard.activeProblem
+            ? {
+                activeProblem: {
+                  ...(sanitizedBoard.activeProblem.problemId
+                    ? { problemId: sanitizedBoard.activeProblem.problemId }
+                    : {}),
+                  title: sanitizedBoard.activeProblem.title,
+                  stem:
+                    stripSpoilerFromPrompt(sanitizedBoard.activeProblem.stem) ||
+                    sanitizedBoard.activeProblem.title,
+                  ...(Array.isArray(sanitizedBoard.activeProblem.constants)
+                    ? { constants: sanitizedBoard.activeProblem.constants }
+                    : {}),
+                  ...(sanitizedBoard.activeProblem.currentStep
+                    ? { currentStep: sanitizedBoard.activeProblem.currentStep }
+                    : {}),
+                  updatedAt: sanitizedBoard.activeProblem.updatedAt,
+                },
+              }
+            : {}),
+        }
+      : null;
     const conceptNameById = new Map(
       (targetDomain.conceptMap?.coreConcepts ?? []).map((c) => [c.id, c.name])
     );
@@ -422,7 +469,7 @@ export function buildModelContextFromStore(
         stuckPoints: s.stuckPoints,
         nextRecommendation: s.nextRecommendation,
       })),
-      teachingBoard: stripBoardDataUrls(targetDomain.teachingBoard) ?? null,
+      teachingBoard: modelBoard,
     };
 
     if (options?.includeBarrierMap !== false) {
@@ -465,6 +512,10 @@ export function buildModelContextFromStore(
     }
 
     context.activeDomain = activeObj;
+  }
+
+  if (actionCues.length > 0) {
+    context.actionCue = actionCues.join(' ');
   }
 
   return context;
