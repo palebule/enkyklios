@@ -33,6 +33,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOOK_SCRIPT = path.resolve(__dirname, '../hooks/stop-safeguard.mjs');
 import { evaluateAttention, computeDomainStats, computeNextReview } from '../src/analytics.ts';
 
+process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH = '1';
+process.env.ENKYKLIOS_DISABLE_BILI_NETWORK = '1';
+
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }

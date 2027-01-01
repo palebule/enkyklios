@@ -338,7 +338,8 @@ export function buildModelContextFromStore(
       activeNode &&
       researchCue.shouldSearch === true &&
       !biliDigest &&
-      process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH !== '1'
+      process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH !== '1' &&
+      process.env.ENKYKLIOS_DISABLE_BILI_NETWORK !== '1'
     ) {
       prefetchBiliForNode(dataDir, {
         domainName: targetDomain.name,

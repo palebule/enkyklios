@@ -660,7 +660,12 @@ export function prefetchBiliForNode(
   dataDir: string,
   params: { domainName: string; archetype?: Archetype; nodeId: string; nodeTitle: string }
 ): void {
-  if (process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH === '1') return;
+  if (
+    process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH === '1' ||
+    process.env.ENKYKLIOS_DISABLE_BILI_NETWORK === '1'
+  ) {
+    return;
+  }
   if (!params.nodeId) return;
   if (readBiliCache(dataDir, params.nodeId)) return;
 

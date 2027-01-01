@@ -13,7 +13,7 @@ class StdioMcpClient {
   constructor(dataDir) {
     this.proc = spawn('node', [SERVER_PATH, `--data-dir=${dataDir}`], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ENKYKLIOS_DISABLE_BILI_PREFETCH: '1' },
+      env: { ...process.env, ENKYKLIOS_DISABLE_BILI_PREFETCH: '1', ENKYKLIOS_DISABLE_BILI_NETWORK: '1' },
     });
     this.nextId = 1;
     this.pending = new Map();

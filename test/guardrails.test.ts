@@ -7,6 +7,9 @@ import { StoreManager } from '../src/store.ts';
 import { parseBoardUpdateInput } from '../src/store/bookkeeping.ts';
 import { TOOL_DEFINITIONS, handleToolCall } from '../src/tools.ts';
 
+process.env.ENKYKLIOS_DISABLE_BILI_PREFETCH = '1';
+process.env.ENKYKLIOS_DISABLE_BILI_NETWORK = '1';
+
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
